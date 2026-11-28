@@ -11,8 +11,10 @@ and bouncy castle's dtls 1.2
 - the media path: `srtp/` (srtp and srtcp), `rtp/` (rtp, rtcp, the adaptive jitter buffer), `stun/` (stun and a turn
   client), `ice/` (the ice agent), `dtls/` (dtls-srtp on bctls), `sctp/` (the data channel over a minimal sctp),
   `sdp/` (a webrtc peer's sdp), `audio/`, `net/`, `android/` (the recorder, player and `MediaCodec` opus)
+- `group/`: a member of telegram's voice chats against its sfu (`GroupCall`, the android wrapper; `GroupConnection`,
+  `GroupAudioMixer`, `GroupJoinPayload`)
 
-no ktproto and no app types: the app (miogram) adapts it as `calls/KtCallsEngine`
+no ktproto and no app types: the app (miogram) adapts it as `calls/KtCallsEngine` and `calls/GroupCallEngine`
 
 ## use
 

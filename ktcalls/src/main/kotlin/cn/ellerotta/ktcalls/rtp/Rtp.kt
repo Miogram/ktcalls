@@ -2,7 +2,7 @@ package cn.ellerotta.ktcalls.rtp
 
 import java.nio.ByteBuffer
 
-/** an rtp packet (rfc 3550 5.1); csrcs, header extensions and padding are dropped when parsing */
+/** an rtp packet (rfc 3550 5.1) with its one-byte header [extensions] (rfc 8285 4.2); csrcs and padding are dropped when parsing */
 class RtpPacket(
     val payloadType: Int,
     val sequence: Int,
@@ -10,25 +10,44 @@ class RtpPacket(
     val ssrc: Int,
     val payload: ByteArray,
     val marker: Boolean = false,
+    val extensions: List<RtpExtension> = emptyList(),
 ) {
-    fun encode(): ByteArray = ByteBuffer.allocate(12 + payload.size)
-        .put(0x80.toByte())
-        .put(((if (marker) 0x80 else 0) or (payloadType and 0x7f)).toByte())
-        .putShort(sequence.toShort())
-        .putInt(timestamp.toInt())
-        .putInt(ssrc)
-        .put(payload)
-        .array()
+    fun extension(id: Int): RtpExtension? = extensions.firstOrNull { it.id == id }
+
+    fun encode(): ByteArray {
+        val words = (extensions.sumOf { 1 + it.data.size } + 3) / 4
+        val header = if (extensions.isEmpty()) 12 else 16 + 4 * words
+        val buffer = ByteBuffer.allocate(header + payload.size)
+            .put((if (extensions.isEmpty()) 0x80 else 0x90).toByte())
+            .put(((if (marker) 0x80 else 0) or (payloadType and 0x7f)).toByte())
+            .putShort(sequence.toShort())
+            .putInt(timestamp.toInt())
+            .putInt(ssrc)
+        if (extensions.isNotEmpty()) {
+            buffer.putShort(ONE_BYTE_PROFILE.toShort()).putShort(words.toShort())
+            extensions.forEach { buffer.put(((it.id shl 4) or (it.data.size - 1)).toByte()).put(it.data) }
+            // zeros up to the next 32 bit word
+            buffer.position(header)
+        }
+        return buffer.put(payload).array()
+    }
 
     companion object {
-        /** the rtp packet in [bytes], null when it is not rtp version 2 or is cut short */
+        /** the profile of a block of one-byte header extensions */
+        const val ONE_BYTE_PROFILE = 0xbede
+
+        /** the rtp packet in [bytes], null when it is not rtp version 2 or is cut short; two-byte header extensions are dropped */
         fun parse(bytes: ByteArray): RtpPacket? {
             if (bytes.size < 12 || (bytes[0].toInt() and 0xc0) != 0x80) return null
             val first = bytes[0].toInt()
             var offset = 12 + 4 * (first and 0x0f)
+            var extensions = emptyList<RtpExtension>()
             if (first and 0x10 != 0) {
                 if (bytes.size < offset + 4) return null
-                offset += 4 + 4 * u16(bytes, offset + 2)
+                val start = offset + 4
+                val profile = u16(bytes, offset)
+                offset = start + 4 * u16(bytes, offset + 2)
+                if (profile == ONE_BYTE_PROFILE && offset <= bytes.size) extensions = oneByteElements(bytes, start, offset)
             }
             var end = bytes.size
             if (first and 0x20 != 0) {
@@ -45,13 +64,55 @@ class RtpPacket(
                 ssrc = buffer.getInt(8),
                 payload = bytes.copyOfRange(offset, end),
                 marker = bytes[1].toInt() and 0x80 != 0,
+                extensions = extensions,
             )
+        }
+
+        // id 0 is a padding byte, id 15 ends the block
+        private fun oneByteElements(bytes: ByteArray, from: Int, to: Int): List<RtpExtension> {
+            val out = ArrayList<RtpExtension>()
+            var at = from
+            while (at < to) {
+                val head = bytes[at].toInt() and 0xff
+                if (head == 0) {
+                    at += 1
+                    continue
+                }
+                val id = head ushr 4
+                val length = (head and 0x0f) + 1
+                if (id == 15 || at + 1 + length > to) break
+                out += RtpExtension(id, bytes.copyOfRange(at + 1, at + 1 + length))
+                at += 1 + length
+            }
+            return out
         }
 
         /** whether a packet demultiplexed as rtp or rtcp (rfc 7983) is rtcp: payload types 192 to 223 (rfc 5761 4) */
         fun isRtcp(bytes: ByteArray): Boolean = bytes.size >= 2 && (bytes[1].toInt() and 0xff) in 192..223
 
         internal fun u16(bytes: ByteArray, at: Int) = ((bytes[at].toInt() and 0xff) shl 8) or (bytes[at + 1].toInt() and 0xff)
+    }
+}
+
+/** a one-byte header extension element (rfc 8285 4.2): an [id] of 1 to 14 and 1 to 16 bytes of [data] */
+class RtpExtension(val id: Int, val data: ByteArray) {
+    init {
+        require(id in 1..14 && data.size in 1..16) { "not a one-byte header extension" }
+    }
+}
+
+/** the audio level of rfc 6464: the [level] in -dbov from 0 to 127 (127 is silence) and the voice activity bit */
+data class AudioLevel(val level: Int, val voice: Boolean) {
+    fun extension(id: Int = ID) = RtpExtension(id, byteArrayOf(((if (voice) 0x80 else 0) or level.coerceIn(0, 127)).toByte()))
+
+    companion object {
+        /** the id telegram's group calls give `urn:ietf:params:rtp-hdrext:ssrc-audio-level` */
+        const val ID = 1
+
+        fun of(packet: RtpPacket, id: Int = ID): AudioLevel? {
+            val value = packet.extension(id)?.data?.get(0)?.toInt() ?: return null
+            return AudioLevel(value and 0x7f, value and 0x80 != 0)
+        }
     }
 }
 

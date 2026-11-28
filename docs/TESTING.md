@@ -8,8 +8,8 @@ the engines under test, `FakeTurnServer` (`stun/`) relays them
 ./gradlew :ktcalls:testDebugUnitTest --tests 'cn.ellerotta.ktcalls.sdp.SdpTest'   # one class
 ```
 
-from miogram's build: `:ktcalls:ktcalls:testDebugUnitTest`. the journals the rows name (1101, 1112 to 1120) are
-miogram's, from before the split
+from miogram's build: `:ktcalls:ktcalls:testDebugUnitTest`. journals 0001 and up are this repository's; the rows'
+1101 and 1112 to 1120 are miogram's, from before the split
 
 | test | kind | what |
 |---|---|---|
@@ -23,3 +23,4 @@ miogram's, from before the split
 | `SctpDataChannelTest` | jvm | journal 1117: crc32c's known value; two channels in virtual time meet from simultaneous starts or one passive side, open "data" and carry text both ways (empty too); with the first init and every fifth packet lost 20 messages still arrive once each in order; a damaged packet is ignored; an init like dcsctp's gets an init ack with only a state cookie and a valid checksum, its cookie echo a cookie ack |
 | `SdpTest` | jvm | journal 1118: an offer as tgcalls' reference engine's caller writes it is read (opus 111, data mid 0, credentials, fingerprint, actpass, ssrc, the host candidate only); the answer takes opus and the data channel in the offer's order with `active`, no extmaps and the bundle `0 1`; video rejected; a second audio section the peer only sends on is answered recvonly; our offer; the dtls role rules; unusable offers |
 | `CallConnectionTest` | jvm, real time | journal 1120: two engines over `FakeInternet` (15 ms) with `FakeTurnServer`, signaling in 50 ms, a marker codec and fake audio: both established, each hears the other in order, mute both ways over the data channel, four signal bars, silence while muted; relay only behind nats through turn; 9 s without a network is reconnecting, the caller restarts ice and both are established with sound again; `stop`'s json has the events and no address |
+| `GroupJoinPayloadTest`, `AudioLevelExtensionTest`, `GroupAudioMixerTest`, `GroupConnectionTest` | jvm, `FakeSfu` over `FakeInternet` | journal 0002: the join payload as json11 writes it (a signed ssrc), the sfu's answer with string fields and stream mode told apart; the audio level element and rtp with one-byte extensions round trip, a packet without them as before; streams mixed with gains and saturated, a silent one freed after 5 s, an unknown source told once, levels as tgcalls maps them; a member against an ice-lite sfu with a dtls client: connected, the mix of two participants with their levels, ours with the extension, nothing while muted, a wrong fingerprint fails, stop frees everything |
