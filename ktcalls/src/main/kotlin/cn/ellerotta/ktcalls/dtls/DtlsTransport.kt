@@ -88,7 +88,7 @@ class DtlsTransport(
 
     private val datagrams = object : DatagramTransport {
         override fun getReceiveLimit() = MTU
-        override fun getSendLimit() = MTU - 28
+        override fun getSendLimit() = SEND_LIMIT
 
         override fun receive(buf: ByteArray, off: Int, len: Int, waitMillis: Int): Int {
             if (closed) throw java.io.InterruptedIOException("closed")
@@ -230,6 +230,9 @@ class DtlsTransport(
 
     companion object {
         private const val MTU = 1500
+
+        // as webrtc: records small enough for a turn relay's channel data on any path
+        private const val SEND_LIMIT = 1200
         private const val POLL_MS = 10
         private const val HANDSHAKE_TIMEOUT_MS = 30_000
         private const val EXPORTER_LABEL = "EXTRACTOR-dtls_srtp"

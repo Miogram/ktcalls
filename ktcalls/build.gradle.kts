@@ -18,7 +18,6 @@ android {
 }
 
 dependencies {
-    implementation(libs.webrtc.android)
     implementation(libs.bouncycastle.tls)
 
     testImplementation(libs.junit)

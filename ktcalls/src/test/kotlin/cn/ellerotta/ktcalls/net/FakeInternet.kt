@@ -8,7 +8,7 @@ import java.net.InetSocketAddress
  * mapping, address-restricted filtering; the lan behind it is the nat's own), packets delivered after [latencyMs] on
  * [loop], [drop] deciding which ones are lost
  */
-class FakeInternet(val loop: VirtualLoop, var latencyMs: Long = 10) {
+class FakeInternet(val loop: EventLoop, var latencyMs: Long = 10) {
     class Nat(val publicIp: InetAddress) {
         internal val mappings = HashMap<Int, Int>()
         internal val allowed = HashMap<Int, HashSet<InetAddress>>()
@@ -19,7 +19,7 @@ class FakeInternet(val loop: VirtualLoop, var latencyMs: Long = 10) {
     var sent = 0
         private set
 
-    private val sockets = HashMap<Pair<InetAddress, Int>, FakeSocket>()
+    private val sockets = java.util.concurrent.ConcurrentHashMap<Pair<InetAddress, Int>, FakeSocket>()
 
     inner class Host(val addresses: List<InetAddress>, val nat: Nat? = null) : UdpNetwork {
         private var nextPort = 50_000
@@ -64,6 +64,7 @@ class FakeInternet(val loop: VirtualLoop, var latencyMs: Long = 10) {
         }
     }
 
+    @Synchronized
     private fun route(socket: FakeSocket, to: InetSocketAddress, data: ByteArray) {
         val host = socket.host
         val sourceIp = host.addresses.firstOrNull { (it.address.size == 16) == (to.address.address.size == 16) } ?: return
@@ -82,6 +83,7 @@ class FakeInternet(val loop: VirtualLoop, var latencyMs: Long = 10) {
         loop.schedule(latencyMs) { deliver(from, to, data) }
     }
 
+    @Synchronized
     private fun deliver(from: InetSocketAddress, to: InetSocketAddress, data: ByteArray) {
         sockets[to.address to to.port]?.let {
             // a private address is only reachable from its own lan

@@ -1,2 +1,1 @@
-# libwebrtc calls back into its java classes by name over jni
--keep class org.webrtc.** { *; }
+# bouncy castle's lightweight tls and crypto run without reflection; nothing to keep

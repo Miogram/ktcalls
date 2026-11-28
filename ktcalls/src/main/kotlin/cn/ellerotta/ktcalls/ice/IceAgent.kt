@@ -22,7 +22,7 @@ data class IceServer(val address: InetSocketAddress, val turn: Boolean, val user
  * the peer's checks (peer reflexive candidates, role conflicts by tiebreaker), and selects a pair: the controlling side
  * nominates the best one that worked with use-candidate, the controlled side takes the peer's nomination and sends on
  * the best working pair until then. the selected pair is kept alive with a check every 2.5 s; nothing heard on it for
- * 3 s is [State.Disconnected] (another working pair takes over), 15 s of that [State.Failed]
+ * 3 s is [State.Disconnected] (another working pair takes over), 8 s of that [State.Failed]
  */
 class IceAgent(
     private val loop: EventLoop,
@@ -93,6 +93,7 @@ class IceAgent(
     private var remoteUfrag: String? = null
     private var remotePassword: String? = null
     private var selected: Pair? = null
+    private var lastDataPair: Pair? = null
     private var nominating = false
     private var timer: Cancellable? = null
     private var lastKeepalive = 0L
@@ -134,9 +135,12 @@ class IceAgent(
         sourcesFor(candidate.ipv6).forEach { pairWith(it, candidate) }
     }
 
-    /** [data] to the peer on the selected pair, or the best working one before a selection; false without one */
+    /**
+     * [data] to the peer on the selected pair (the best working one before a nomination), or before any on the pair the
+     * peer's last packet came on, so a dtls answer finds its way; false without one
+     */
     fun send(data: ByteArray): Boolean {
-        val pair = selected ?: return false
+        val pair = selected ?: lastDataPair?.takeIf { it in pairs } ?: return false
         pair.source.send(pair.remote.address, data)
         return true
     }
@@ -153,6 +157,7 @@ class IceAgent(
         pairs.clear()
         triggered.clear()
         selected = null
+        lastDataPair = null
         nominating = false
         disconnectedSince = 0
         setState(State.New)
@@ -298,6 +303,7 @@ class IceAgent(
         }
         val pair = pairs.firstOrNull { it.source === source && it.remote.address == from } ?: return
         pair.lastReceived = loop.now()
+        lastDataPair = pair
         listener.onPacket(data)
     }
 
@@ -514,7 +520,7 @@ class IceAgent(
         private const val BACKUP_KEEPALIVE_MS = 10_000L
         private const val SILENCE_MS = 3_000L
         private const val RETRY_MS = 5_000L
-        private const val FAIL_MS = 15_000L
+        private const val FAIL_MS = 8_000L
         private const val NOMINATION_DELAY_MS = 300L
         private const val MAX_PAIRS = 100
         private const val ROLE_CONFLICT = 487

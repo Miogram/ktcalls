@@ -199,6 +199,9 @@ class ReceiveStatistics(private val clockRate: Int) {
         jitter += (d - jitter) / 16.0
     }
 
+    /** the extended highest sequence and the packets received so far, for loss over any interval */
+    fun progress(): Pair<Long, Long> = (cycles + maxSeq) to received
+
     fun onSenderReport(ntp: Long, nowMs: Long) {
         lastSrNtp = ntp
         lastSrAtMs = nowMs
