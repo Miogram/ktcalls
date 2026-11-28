@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - ktcalls is its own repository, split from miogram with its history: a gradle build of its own (`settings.gradle.kts`, the wrapper, `gradle/libs.versions.toml` on miogram's agp and kotlin), `group` `cn.ellerotta.ktcalls` and `version` 0.1.0, a `release` maven publication of the aar, and the lint checks miogram ran over it (`NewApi`, `WrongConstant`) as `:ktcalls:lintRelease` (journal 0001)
 - voice chats: `group/`, a member of telegram's voice chats against its ice-lite sfu: the join payload as tgcalls writes it and the sfu's answer (stream mode told apart), ice without stun or turn, dtls-srtp, our opus with the audio level extension (rtp's one-byte header extensions), the participants' streams mixed with their gains and their levels, `GroupCall` on the platform's audio (journal 0002, miogram's journal 1126)
+- live streams: `stream/`, the parts of telegram's stream mode: an rtmp stream's unified part (`BroadcastPart`) and ogg opus with telegram's tags (`OggOpus`), played by `StreamPlayer` on the platform's extractor, codec and one `AudioTrack`, channels mixed to mono (journal 0003, miogram's journal 1128)
 
 ### Before the split (miogram, journals 1101 and 1112 to 1121)
 

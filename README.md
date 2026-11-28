@@ -13,6 +13,8 @@ and bouncy castle's dtls 1.2
   `sdp/` (a webrtc peer's sdp), `audio/`, `net/`, `android/` (the recorder, player and `MediaCodec` opus)
 - `group/`: a member of telegram's voice chats against its sfu (`GroupCall`, the android wrapper; `GroupConnection`,
   `GroupAudioMixer`, `GroupJoinPayload`)
+- `stream/`: the parts of telegram's stream mode (live streams) and their player (`BroadcastPart`, `OggOpus`,
+  `StreamPlayer`)
 
 no ktproto and no app types: the app (miogram) adapts it as `calls/KtCallsEngine` and `calls/GroupCallEngine`
 
