@@ -1,0 +1,243 @@
+package cn.ellerotta.ktcalls.rtp
+
+import java.nio.ByteBuffer
+
+/** an rtp packet (rfc 3550 5.1); csrcs, header extensions and padding are dropped when parsing */
+class RtpPacket(
+    val payloadType: Int,
+    val sequence: Int,
+    val timestamp: Long,
+    val ssrc: Int,
+    val payload: ByteArray,
+    val marker: Boolean = false,
+) {
+    fun encode(): ByteArray = ByteBuffer.allocate(12 + payload.size)
+        .put(0x80.toByte())
+        .put(((if (marker) 0x80 else 0) or (payloadType and 0x7f)).toByte())
+        .putShort(sequence.toShort())
+        .putInt(timestamp.toInt())
+        .putInt(ssrc)
+        .put(payload)
+        .array()
+
+    companion object {
+        /** the rtp packet in [bytes], null when it is not rtp version 2 or is cut short */
+        fun parse(bytes: ByteArray): RtpPacket? {
+            if (bytes.size < 12 || (bytes[0].toInt() and 0xc0) != 0x80) return null
+            val first = bytes[0].toInt()
+            var offset = 12 + 4 * (first and 0x0f)
+            if (first and 0x10 != 0) {
+                if (bytes.size < offset + 4) return null
+                offset += 4 + 4 * u16(bytes, offset + 2)
+            }
+            var end = bytes.size
+            if (first and 0x20 != 0) {
+                val padding = bytes[end - 1].toInt() and 0xff
+                if (padding == 0) return null
+                end -= padding
+            }
+            if (offset > end) return null
+            val buffer = ByteBuffer.wrap(bytes)
+            return RtpPacket(
+                payloadType = bytes[1].toInt() and 0x7f,
+                sequence = u16(bytes, 2),
+                timestamp = buffer.getInt(4).toLong() and 0xffffffffL,
+                ssrc = buffer.getInt(8),
+                payload = bytes.copyOfRange(offset, end),
+                marker = bytes[1].toInt() and 0x80 != 0,
+            )
+        }
+
+        /** whether a packet demultiplexed as rtp or rtcp (rfc 7983) is rtcp: payload types 192 to 223 (rfc 5761 4) */
+        fun isRtcp(bytes: ByteArray): Boolean = bytes.size >= 2 && (bytes[1].toInt() and 0xff) in 192..223
+
+        internal fun u16(bytes: ByteArray, at: Int) = ((bytes[at].toInt() and 0xff) shl 8) or (bytes[at + 1].toInt() and 0xff)
+    }
+}
+
+/** a report block of an rtcp sender or receiver report (rfc 3550 6.4.1) */
+data class ReportBlock(
+    val ssrc: Int,
+    val fractionLost: Int,
+    val cumulativeLost: Int,
+    val highestSequence: Long,
+    val jitter: Long,
+    val lastSr: Long,
+    val delaySinceLastSr: Long,
+)
+
+/** the parts of a compound rtcp packet this engine reads: sender report times and the report blocks about us */
+sealed interface RtcpPacket {
+    data class SenderReport(val ssrc: Int, val ntp: Long, val rtpTimestamp: Long, val packets: Long, val octets: Long, val blocks: List<ReportBlock>) : RtcpPacket
+    data class ReceiverReport(val ssrc: Int, val blocks: List<ReportBlock>) : RtcpPacket
+    data class Bye(val ssrcs: List<Int>) : RtcpPacket
+
+    companion object {
+        private const val SR = 200
+        private const val RR = 201
+        private const val SDES = 202
+        private const val BYE = 203
+
+        /** the sender and receiver reports and byes of a compound packet; other kinds are skipped */
+        fun parse(bytes: ByteArray): List<RtcpPacket> {
+            val out = ArrayList<RtcpPacket>()
+            val buffer = ByteBuffer.wrap(bytes)
+            var at = 0
+            while (at + 4 <= bytes.size) {
+                if ((bytes[at].toInt() and 0xc0) != 0x80) break
+                val count = bytes[at].toInt() and 0x1f
+                val type = bytes[at + 1].toInt() and 0xff
+                val length = 4 * (RtpPacket.u16(bytes, at + 2) + 1)
+                if (at + length > bytes.size) break
+                fun blocks(from: Int): List<ReportBlock> = (0 until count).mapNotNull { i ->
+                    val b = from + 24 * i
+                    if (b + 24 > at + length) return@mapNotNull null
+                    val lostWord = buffer.getInt(b + 4)
+                    ReportBlock(
+                        ssrc = buffer.getInt(b),
+                        fractionLost = lostWord ushr 24,
+                        cumulativeLost = (lostWord shl 8) shr 8,
+                        highestSequence = buffer.getInt(b + 8).toLong() and 0xffffffffL,
+                        jitter = buffer.getInt(b + 12).toLong() and 0xffffffffL,
+                        lastSr = buffer.getInt(b + 16).toLong() and 0xffffffffL,
+                        delaySinceLastSr = buffer.getInt(b + 20).toLong() and 0xffffffffL,
+                    )
+                }
+                when (type) {
+                    SR -> if (length >= 28) out += SenderReport(
+                        ssrc = buffer.getInt(at + 4),
+                        ntp = buffer.getLong(at + 8),
+                        rtpTimestamp = buffer.getInt(at + 16).toLong() and 0xffffffffL,
+                        packets = buffer.getInt(at + 20).toLong() and 0xffffffffL,
+                        octets = buffer.getInt(at + 24).toLong() and 0xffffffffL,
+                        blocks = blocks(at + 28),
+                    )
+                    RR -> if (length >= 8) out += ReceiverReport(buffer.getInt(at + 4), blocks(at + 8))
+                    BYE -> out += Bye((0 until count).filter { at + 4 + 4 * it + 4 <= at + length }.map { buffer.getInt(at + 4 + 4 * it) })
+                }
+                at += length
+            }
+            return out
+        }
+
+        /**
+         * a compound packet of a sender report (when [sent] has packets) or a receiver report from [ssrc], with the
+         * [block] about the peer when there is one, and an sdes cname (rfc 3550 6.1)
+         */
+        fun compound(ssrc: Int, cname: String, sent: SenderInfo?, block: ReportBlock?): ByteArray {
+            val blocks = listOfNotNull(block)
+            val report = if (sent != null) {
+                ByteBuffer.allocate(28 + 24 * blocks.size)
+                    .put((0x80 or blocks.size).toByte()).put(SR.toByte()).putShort((6 + 6 * blocks.size).toShort())
+                    .putInt(ssrc).putLong(sent.ntp).putInt(sent.rtpTimestamp.toInt()).putInt(sent.packets.toInt()).putInt(sent.octets.toInt())
+            } else {
+                ByteBuffer.allocate(8 + 24 * blocks.size)
+                    .put((0x80 or blocks.size).toByte()).put(RR.toByte()).putShort((1 + 6 * blocks.size).toShort())
+                    .putInt(ssrc)
+            }
+            for (b in blocks) {
+                report.putInt(b.ssrc)
+                report.putInt((b.fractionLost shl 24) or (b.cumulativeLost and 0xffffff))
+                report.putInt(b.highestSequence.toInt()).putInt(b.jitter.toInt()).putInt(b.lastSr.toInt()).putInt(b.delaySinceLastSr.toInt())
+            }
+            val name = cname.toByteArray(Charsets.UTF_8)
+            // ssrc, cname item (type, length, text), a terminating zero, padded to 32 bits
+            val chunk = 4 + 2 + name.size + 1
+            val padded = (chunk + 3) / 4 * 4
+            val sdes = ByteBuffer.allocate(4 + padded)
+                .put(0x81.toByte()).put(SDES.toByte()).putShort((padded / 4).toShort())
+                .putInt(ssrc).put(1).put(name.size.toByte()).put(name)
+            return report.array() + sdes.array()
+        }
+    }
+}
+
+/** what a sender report says of our sending: the wall clock as ntp, the matching rtp time and the counts */
+class SenderInfo(val ntp: Long, val rtpTimestamp: Long, val packets: Long, val octets: Long)
+
+/**
+ * the receiving side's statistics of one ssrc for receiver reports (rfc 3550 a.3, a.8): the extended highest sequence,
+ * losses, interarrival jitter in timestamp units, and the last sender report for the round trip
+ */
+class ReceiveStatistics(private val clockRate: Int) {
+    private var started = false
+    private var baseSeq = 0L
+    private var maxSeq = 0
+    private var cycles = 0L
+    private var received = 0L
+    private var expectedPrior = 0L
+    private var receivedPrior = 0L
+    private var lastTransit = 0L
+    private var jitter = 0.0
+    private var lastSrNtp = 0L
+    private var lastSrAtMs = 0L
+    var ssrc = 0
+        private set
+
+    fun onPacket(packet: RtpPacket, arrivalMs: Long) {
+        if (!started || packet.ssrc != ssrc) {
+            started = true
+            ssrc = packet.ssrc
+            baseSeq = packet.sequence.toLong()
+            maxSeq = packet.sequence
+            cycles = 0
+            received = 0
+            expectedPrior = 0
+            receivedPrior = 0
+            jitter = 0.0
+            lastTransit = arrivalMs * clockRate / 1000 - packet.timestamp
+        }
+        val delta = (packet.sequence - maxSeq) and 0xffff
+        if (delta in 1 until 0x8000) {
+            if (packet.sequence < maxSeq) cycles += 0x10000
+            maxSeq = packet.sequence
+        }
+        received += 1
+        val transit = arrivalMs * clockRate / 1000 - packet.timestamp
+        val d = kotlin.math.abs(transit - lastTransit)
+        lastTransit = transit
+        jitter += (d - jitter) / 16.0
+    }
+
+    fun onSenderReport(ntp: Long, nowMs: Long) {
+        lastSrNtp = ntp
+        lastSrAtMs = nowMs
+    }
+
+    /** the block about this ssrc for our next report, null before a packet came */
+    fun reportBlock(nowMs: Long): ReportBlock? {
+        if (!started) return null
+        val extendedMax = cycles + maxSeq
+        val expected = extendedMax - baseSeq + 1
+        val lost = (expected - received).coerceIn(-0x800000, 0x7fffff)
+        val expectedInterval = expected - expectedPrior
+        val receivedInterval = received - receivedPrior
+        expectedPrior = expected
+        receivedPrior = received
+        val lostInterval = expectedInterval - receivedInterval
+        val fraction = if (expectedInterval <= 0 || lostInterval <= 0) 0 else ((lostInterval shl 8) / expectedInterval).toInt().coerceAtMost(255)
+        val lsr = (lastSrNtp ushr 16) and 0xffffffffL
+        val dlsr = if (lastSrNtp == 0L) 0L else (nowMs - lastSrAtMs) * 65536 / 1000
+        return ReportBlock(ssrc, fraction, lost.toInt(), extendedMax and 0xffffffffL, jitter.toLong(), lsr, dlsr)
+    }
+
+    companion object {
+        /** the round trip in ms from a report block about us (rfc 3550 6.4.1), null without a sender report in it */
+        fun roundTripMs(block: ReportBlock, nowNtp: Long): Long? {
+            if (block.lastSr == 0L) return null
+            val now = (nowNtp ushr 16) and 0xffffffffL
+            val rtt = (now - block.lastSr - block.delaySinceLastSr) and 0xffffffffL
+            return if (rtt > 0x7fffffffL) null else rtt * 1000 / 65536
+        }
+
+        private const val NTP_EPOCH_OFFSET_MS = 2_208_988_800_000L
+
+        /** the 64 bit ntp time of a unix time in ms */
+        fun ntpOf(unixMs: Long): Long {
+            val ms = unixMs + NTP_EPOCH_OFFSET_MS
+            val seconds = ms / 1000
+            val fraction = (ms % 1000 shl 32) / 1000
+            return (seconds shl 32) or fraction
+        }
+    }
+}
