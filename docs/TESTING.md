@@ -1,0 +1,25 @@
+# testing
+
+everything is jvm unit tests, no device: `FakeInternet` (`net/`) carries datagrams in virtual or real time between
+the engines under test, `FakeTurnServer` (`stun/`) relays them
+
+```
+./gradlew :ktcalls:testDebugUnitTest                                    # all of them
+./gradlew :ktcalls:testDebugUnitTest --tests 'cn.ellerotta.ktcalls.sdp.SdpTest'   # one class
+```
+
+from miogram's build: `:ktcalls:ktcalls:testDebugUnitTest`. the journals the rows name (1101, 1112 to 1120) are
+miogram's, from before the split
+
+| test | kind | what |
+|---|---|---|
+| `SignalingConnectionTest` | jvm | journal 1101: the caller's first packet and the callee's ack equal vectors made with python and `openssl enc -aes-256-ctr` from tgcalls' packet layout; an ack empties the queue; messages both ways in order with repeats dropped and acks riding along; a lost message resent no earlier than 3 s and taken once; another key, a damaged packet or the sender's own direction refused; the crypto round trip both ways |
+| `SignalingMessageTest` | jvm | journal 1101: offers, answers and candidates round trip; json as tgcalls' json11 writes it is read (spaces, sorted keys, absent media state fields as false); the media state carries every field tgcalls reads; other kinds and broken json are not understood |
+| `SrtpTest` | jvm | journal 1112: srtp key derivation and the aes-cm keystream equal rfc 3711 b.3 and b.2; an aes-cm/hmac-sha1-80 rtp and srtcp packet equal vectors made with `openssl enc -aes-128-ctr` and python's `hmac`; gcm rtp and srtcp equal rfc 7714 16.1.1 and 17.1; damaged packets, replays and the other direction's keys refused; the dtls keying material split between client and server; a sequence wrap with reordering stays in step |
+| `RtpTest`, `JitterBufferTest` | jvm | journal 1113: rtp round trips and skips csrcs, extensions and padding; rtcp told from rtp; compound reports round trip; receive statistics count losses across a sequence wrap (fraction 25 for 20 in 200); the round trip from lsr and dlsr. the jitter buffer in virtual time: in order after the minimum delay, reorder fixed, 5 % loss concealed in place, 100 ms of jitter raises the delay to 100 to 140 ms with at most 1 % late, 600 ms capped at 200 ms, a very late packet dropped, the delay back down after the jitter goes, a pause goes silent and starts over |
+| `StunTest`, `TurnClientTest` | jvm | journal 1114: rfc 5769's four messages parse and verify (integrity with short and long-term keys, fingerprints), two encode back byte for byte; the turn client against `FakeTurnServer` on `FakeInternet`: allocation after the 401, a stale nonce retried, wrong credentials and a silent server fail, permissions gate the relay, send indications then channel data both ways, refreshes over 20 minutes, the allocation given back |
+| `IceAgentTest` | jvm | journal 1115: two ice agents on `FakeInternet` with `FakeTurnServer`: public hosts connect host to host, two nats through reflexive addresses, relay only through turn, a firewall falls back to the relay, two controlling agents settle, a silent peer is found as peer reflexive, silence disconnects after 3 s and fails after 15 s and traffic brings it back, a restart connects again; webrtc candidate lines parse, reflector names, mdns, tcp and component 2 are left out |
+| `DtlsTransportTest` | jvm | journal 1116: two bctls dtls 1.2 transports export the same gcm keying material and srtp keyed from them reads across; application data both ways; aes-cm when the client offers only it; lost first flights resent; a certificate other than the signalled fingerprint fails on either side; the self-signed ecdsa p-256 certificate parses and verifies with the jdk |
+| `SctpDataChannelTest` | jvm | journal 1117: crc32c's known value; two channels in virtual time meet from simultaneous starts or one passive side, open "data" and carry text both ways (empty too); with the first init and every fifth packet lost 20 messages still arrive once each in order; a damaged packet is ignored; an init like dcsctp's gets an init ack with only a state cookie and a valid checksum, its cookie echo a cookie ack |
+| `SdpTest` | jvm | journal 1118: an offer as tgcalls' reference engine's caller writes it is read (opus 111, data mid 0, credentials, fingerprint, actpass, ssrc, the host candidate only); the answer takes opus and the data channel in the offer's order with `active`, no extmaps and the bundle `0 1`; video rejected; a second audio section the peer only sends on is answered recvonly; our offer; the dtls role rules; unusable offers |
+| `CallConnectionTest` | jvm, real time | journal 1120: two engines over `FakeInternet` (15 ms) with `FakeTurnServer`, signaling in 50 ms, a marker codec and fake audio: both established, each hears the other in order, mute both ways over the data channel, four signal bars, silence while muted; relay only behind nats through turn; 9 s without a network is reconnecting, the caller restarts ice and both are established with sound again; `stop`'s json has the events and no address |

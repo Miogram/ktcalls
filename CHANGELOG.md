@@ -1,0 +1,16 @@
+# changelog
+
+all notable changes to this project are documented in this file
+
+the format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
+
+## [Unreleased]
+
+### Added
+
+- ktcalls is its own repository, split from miogram with its history: a gradle build of its own (`settings.gradle.kts`, the wrapper, `gradle/libs.versions.toml` on miogram's agp and kotlin), `group` `cn.ellerotta.ktcalls` and `version` 0.1.0, a `release` maven publication of the aar, and the lint checks miogram ran over it (`NewApi`, `WrongConstant`) as `:ktcalls:lintRelease` (journal 0001)
+
+### Before the split (miogram, journals 1101 and 1112 to 1121)
+
+- telegram's call protocol 10.0.0 as a webrtc peer: the encrypted, acked signaling and its json; srtp and srtcp; rtp, rtcp and an adaptive jitter buffer; stun and a turn client; an ice agent; dtls-srtp on bouncy castle; the data channel over a minimal sctp; the sdp of a webrtc peer; audio on the platform's recorder, player and opus codec; `KtCall` on that kotlin media path, without google's webrtc

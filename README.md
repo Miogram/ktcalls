@@ -1,0 +1,56 @@
+# ktcalls
+
+telegram's 1:1 call protocol (library version 10.0.0) as a webrtc peer in kotlin for android (minSdk 31), with no
+native code and no google webrtc: the media path is kotlin on the platform's audio recorder, player and opus codec,
+and bouncy castle's dtls 1.2
+
+- `KtCall`: the android wrapper an app drives (`KtCallConfig`, `RtcServer`)
+- `CallConnection`: negotiation, ice, dtls-srtp, the data channel and audio of one call
+- `SignalingConnection`, `SignalingCrypto`: the encrypted, acked signaling telegram's apps exchange through
+  `phone.sendSignalingData`; `SignalingMessage`: its json
+- the media path: `srtp/` (srtp and srtcp), `rtp/` (rtp, rtcp, the adaptive jitter buffer), `stun/` (stun and a turn
+  client), `ice/` (the ice agent), `dtls/` (dtls-srtp on bctls), `sctp/` (the data channel over a minimal sctp),
+  `sdp/` (a webrtc peer's sdp), `audio/`, `net/`, `android/` (the recorder, player and `MediaCodec` opus)
+
+no ktproto and no app types: the app (miogram) adapts it as `calls/KtCallsEngine`
+
+## use
+
+miogram includes this repository as a gradle included build: the two repositories are siblings and the folder is
+named `ktcalls`
+
+```
+some-dir/
+  ktproto/       the mtproto library, includeBuild("../ktproto")
+  ktcalls/       this repository, includeBuild("../ktcalls")
+  ktproto-poc/   the app (Miogram)
+```
+
+the app depends on `cn.ellerotta.ktcalls:ktcalls`, which gradle substitutes with the module `:ktcalls` of this
+build. `version` is in `gradle.properties`, `group` in `ktcalls/build.gradle.kts` (the root project, also named
+ktcalls, has none, else the coordinates are not unique in the app's composite); agp and kotlin in
+`gradle/libs.versions.toml` stay on the app's versions (one agp across the included builds)
+
+## build and test
+
+needs jdk 17 and the android sdk with platform 37 (`sdk.dir` in `local.properties` or `ANDROID_HOME`)
+
+```
+./gradlew :ktcalls:testDebugUnitTest      # everything, jvm only (docs/TESTING.md)
+./gradlew :ktcalls:lintRelease            # NewApi and WrongConstant against minSdk 31
+./gradlew :ktcalls:assembleRelease        # the aar
+```
+
+from the app's build the same tasks are `:ktcalls:ktcalls:<task>`
+
+third party: bouncy castle 1.87 (`bctls`, `bcprov`, `bcutil`, the bouncy castle licence, mit; maven central
+`org.bouncycastle`)
+
+## history
+
+ktcalls was written as the module `:ktcalls` of miogram (its journals 1101 and 1112 to 1121) and split into this
+repository with its history (`docs/journal/0001-split-from-miogram.md`); journal numbers in the commits before the
+split are miogram's
+
+commits: one lowercase conventional commit subject per change, `type(scope): subject (journal NNNN)`, a journal in
+`docs/journal/NNNN-*.md` and a line in `CHANGELOG.md`
