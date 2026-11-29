@@ -64,6 +64,9 @@ class DtlsTransport(
     @Volatile private var transport: DTLSTransport? = null
     private var thread: Thread? = null
 
+    // the peer's certificate matched the signalled fingerprint; no keys are exported before. handshake thread only
+    private var verified = false
+
     fun start() {
         thread = Thread(::run, "ktcalls-dtls").apply {
             isDaemon = true
@@ -146,9 +149,13 @@ class DtlsTransport(
         val first = peer?.takeIf { !it.isEmpty }?.getCertificateAt(0) ?: throw TlsFatalAlert(AlertDescription.bad_certificate)
         val expected = remoteFingerprint() ?: throw TlsFatalAlert(AlertDescription.bad_certificate)
         if (!DtlsCertificate.fingerprintOf(first.encoded).equals(expected, ignoreCase = true)) throw TlsFatalAlert(AlertDescription.bad_certificate)
+        verified = true
     }
 
+    // a handshake that completed without the peer's certificate checked (bctls skipping the callback on some path:
+    // a resumed session, a client that left its certificate out) fails here instead of keying srtp
     private fun connected(context: TlsContext, profileId: Int) {
+        if (!verified) throw TlsFatalAlert(AlertDescription.bad_certificate)
         val profile = SrtpProfile.of(profileId) ?: throw TlsFatalAlert(AlertDescription.illegal_parameter)
         listener.onConnected(profile, context.exportKeyingMaterial(EXPORTER_LABEL, null, profile.keyingMaterialLength))
     }

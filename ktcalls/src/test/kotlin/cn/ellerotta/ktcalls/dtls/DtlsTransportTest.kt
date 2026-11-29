@@ -5,6 +5,7 @@ import cn.ellerotta.ktcalls.srtp.SrtpProfile
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
@@ -40,20 +41,22 @@ class DtlsTransportTest {
     private val clientCertificate = DtlsCertificate.generate()
     private val serverCertificate = DtlsCertificate.generate()
 
-    // the two ends wired to each other; [lose] drops the record with that number (counted both ways together)
+    // the two ends wired to each other; [lose] drops the record with that number (counted both ways together),
+    // [clientToServer] rewrites or drops (null) what the client sends
     private fun pair(
         clientExpects: String = serverCertificate.fingerprint,
         serverExpects: String = clientCertificate.fingerprint,
         clientProfiles: List<SrtpProfile> = SrtpProfile.entries.reversed(),
         serverProfiles: List<SrtpProfile> = SrtpProfile.entries.reversed(),
         lose: Set<Int> = emptySet(),
+        clientToServer: (ByteArray) -> ByteArray? = { it },
     ): Triple<End, End, Pair<DtlsTransport, DtlsTransport>> {
         val clientEnd = End("client")
         val serverEnd = End("server")
         val count = AtomicInteger()
         lateinit var client: DtlsTransport
         lateinit var server: DtlsTransport
-        client = DtlsTransport(true, clientCertificate, { clientExpects }, { if (count.getAndIncrement() !in lose) server.receive(it) }, clientEnd, clientProfiles)
+        client = DtlsTransport(true, clientCertificate, { clientExpects }, { if (count.getAndIncrement() !in lose) clientToServer(it)?.let(server::receive) }, clientEnd, clientProfiles)
         server = DtlsTransport(false, serverCertificate, { serverExpects }, { if (count.getAndIncrement() !in lose) client.receive(it) }, serverEnd, serverProfiles)
         server.start()
         client.start()
@@ -120,6 +123,81 @@ class DtlsTransportTest {
         assertEquals(1L, serverEnd.connected.count)
         more.first.close()
         more.second.close()
+    }
+
+    /**
+     * the client's plaintext flight with its Certificate handshake message left out ([omit]: the messages after it
+     * renumbered, as a client that never sent one) or emptied (a certificate message of no certificates)
+     */
+    private fun withoutClientCertificate(omit: Boolean): (ByteArray) -> ByteArray? {
+        var certificateSeq = -1
+        return { datagram ->
+            val out = java.io.ByteArrayOutputStream()
+            var i = 0
+            while (i + 13 <= datagram.size) {
+                val length = u16(datagram, i + 11)
+                val record = datagram.copyOfRange(i, i + 13 + length)
+                i += 13 + length
+                // a handshake record of epoch 0
+                if (record[0].toInt() != 22 || u16(record, 3) != 0) {
+                    out.write(record)
+                    continue
+                }
+                val messages = java.io.ByteArrayOutputStream()
+                var j = 13
+                while (j + 12 <= record.size) {
+                    val type = record[j].toInt() and 0xff
+                    val seq = u16(record, j + 4)
+                    val fragment = (record[j + 9].toInt() and 0xff shl 16) or u16(record, j + 10)
+                    val message = record.copyOfRange(j, j + 12 + fragment)
+                    j += 12 + fragment
+                    when {
+                        type == 11 -> {
+                            certificateSeq = seq
+                            // an empty certificate list: its 3 byte length, in a message of 3 bytes in one fragment
+                            if (!omit) messages.write(byteArrayOf(11, 0, 0, 3) + message.copyOfRange(4, 6) + byteArrayOf(0, 0, 0, 0, 0, 3, 0, 0, 0))
+                        }
+                        omit && certificateSeq >= 0 && seq > certificateSeq -> {
+                            message[4] = (seq - 1 shr 8).toByte()
+                            message[5] = (seq - 1).toByte()
+                            messages.write(message)
+                        }
+                        else -> messages.write(message)
+                    }
+                }
+                val body = messages.toByteArray()
+                if (body.isEmpty()) continue
+                record[11] = (body.size shr 8).toByte()
+                record[12] = body.size.toByte()
+                out.write(record.copyOfRange(0, 13) + body)
+            }
+            out.toByteArray().takeIf { it.isNotEmpty() }
+        }
+    }
+
+    private fun u16(bytes: ByteArray, at: Int) = (bytes[at].toInt() and 0xff shl 8) or (bytes[at + 1].toInt() and 0xff)
+
+    @Test
+    fun aClientThatLeavesOutItsCertificateGetsNoKeys() {
+        val (_, serverEnd, transports) = pair(clientToServer = withoutClientCertificate(omit = true))
+        assertTrue(serverEnd.failed.await(20, TimeUnit.SECONDS))
+        // bctls refuses dtls 1.2 without the message (rfc 5246 7.4.6) before our check is reached
+        assertEquals("dtls alert unexpected_message", serverEnd.failure)
+        assertEquals(1L, serverEnd.connected.count)
+        assertNull(serverEnd.material)
+        transports.first.close()
+        transports.second.close()
+    }
+
+    @Test
+    fun aClientWithAnEmptyCertificateGetsNoKeys() {
+        val (_, serverEnd, transports) = pair(clientToServer = withoutClientCertificate(omit = false))
+        assertTrue(serverEnd.failed.await(20, TimeUnit.SECONDS))
+        assertEquals("dtls alert bad_certificate", serverEnd.failure)
+        assertEquals(1L, serverEnd.connected.count)
+        assertNull(serverEnd.material)
+        transports.first.close()
+        transports.second.close()
     }
 
     @Test
