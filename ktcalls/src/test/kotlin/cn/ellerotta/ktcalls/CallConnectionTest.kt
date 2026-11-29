@@ -94,7 +94,10 @@ class CallConnectionTest {
         }
     }
 
-    private class Side(val connection: CallConnection, val loop: ExecutorLoop, val events: Events, val audio: FakeAudio)
+    private class Side(val connection: CallConnection, val loop: ExecutorLoop, val events: Events, val audio: FakeAudio) {
+        /** the messages this side's signaling told the peer, read back as the peer reads them */
+        val told: MutableList<SignalingMessage> = Collections.synchronizedList(ArrayList())
+    }
 
     private fun call(p2pAllowed: Boolean, natted: Boolean = false, block: (Side, Side, FakeTurnServer, FakeInternet) -> Unit) {
         val network = loop("network")
@@ -112,9 +115,16 @@ class CallConnectionTest {
         }
         val caller = side("caller", true, if (natted) internet.Host(listOf(ip("192.168.1.10")), FakeInternet.Nat(ip("198.51.100.7"))) else internet.Host(listOf(ip("198.51.100.1"))))
         val callee = side("callee", false, if (natted) internet.Host(listOf(ip("10.0.0.20")), FakeInternet.Nat(ip("192.0.2.9"))) else internet.Host(listOf(ip("198.51.100.2"))))
+        // a reader of each side's packets on its own thread, as the other side's signaling decrypts them
+        fun tap(side: Side, outgoing: Boolean): (ByteArray) -> Unit {
+            val reader = SignalingConnection(key, !outgoing, { 0L }) { _, _ -> }
+            return { data -> reader.receive(data)?.forEach { bytes -> SignalingMessage.decode(bytes)?.let { side.told += it } } }
+        }
+        val callerTap = tap(caller, true)
+        val calleeTap = tap(callee, false)
         // telegram's servers carry the signaling in 50 ms
-        caller.events.peer = { data -> network.schedule(50) { callee.loop.post { callee.connection.receiveSignaling(data) } } }
-        callee.events.peer = { data -> network.schedule(50) { caller.loop.post { caller.connection.receiveSignaling(data) } } }
+        caller.events.peer = { data -> callerTap(data); network.schedule(50) { callee.loop.post { callee.connection.receiveSignaling(data) } } }
+        callee.events.peer = { data -> calleeTap(data); network.schedule(50) { caller.loop.post { caller.connection.receiveSignaling(data) } } }
         caller.loop.post { caller.connection.start() }
         callee.loop.post { callee.connection.start() }
         try {
@@ -171,6 +181,14 @@ class CallConnectionTest {
         assertTrue("both established", waitFor(15) { caller.events.states.lastOrNull() == KtCall.State.Established && callee.events.states.lastOrNull() == KtCall.State.Established })
         assertHearsTheOther(callee)
         assertTrue("through the relay", turn.relayedOut > 50)
+        // the peer is told relay candidates only, their related address masked: never a nat's public address nor a private one
+        for ((side, own) in listOf(caller to listOf("198.51.100.7", "192.168.1.10"), callee to listOf("192.0.2.9", "10.0.0.20"))) {
+            val told = synchronized(side.told) { side.told.toList() }
+            val candidates = told.filterIsInstance<SignalingMessage.Candidate>().map { it.sdp }
+            assertTrue(candidates.toString(), candidates.isNotEmpty() && candidates.all { " typ relay raddr 0.0.0.0 rport 0 " in it })
+            val text = told.joinToString("\n") { String(it.encode()) }
+            own.forEach { assertTrue("$it is never told: $text", it !in text) }
+        }
     }
 
     @Test

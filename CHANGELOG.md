@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- relay-only calls (`p2p_allowed` false) no longer tell the peer the device's public address: a relay candidate's related address was the turn-mapped address (`raddr <public ip> rport <port>`); it is now `0.0.0.0` port 0 for every relay candidate, as telegram's clients and libwebrtc write it (journal 0004)
+
 ## [0.2.0] - 2026-11-29
 
 ### Added

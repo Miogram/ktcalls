@@ -34,6 +34,12 @@ data class IceCandidate(
         fun priority(type: Type, localPreference: Int): Long = (type.preference.toLong() shl 24) + (localPreference.toLong() shl 8) + 255
 
         /**
+         * the related address of a relay candidate: unspecified, port 0, as libwebrtc's sanitized candidates and
+         * telegram's clients write it; never the turn-mapped address, the device's own public one (journal 0004)
+         */
+        fun maskedRelated(ipv6: Boolean): InetSocketAddress = InetSocketAddress(InetAddress.getByAddress(ByteArray(if (ipv6) 16 else 4)), 0)
+
+        /**
          * the udp candidate in an sdp line (with or without `a=`); null for tcp, for host names (telegram's
          * `reflector-…` relays, mdns `.local` names) that are never resolved here, and for lines not understood
          */

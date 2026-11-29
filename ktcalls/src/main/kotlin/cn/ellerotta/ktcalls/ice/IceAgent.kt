@@ -18,11 +18,12 @@ data class IceServer(val address: InetSocketAddress, val turn: Boolean, val user
 /**
  * a full ice agent for one udp component (rfc 8445) on [loop]. it gathers host candidates from one socket per address
  * family, server reflexive ones from the stun servers and relayed ones from the turn servers ([relayOnly] keeps only
- * these), pairs them with the peer's, checks pairs every [PACING_MS] by priority with triggered checks first, answers
- * the peer's checks (peer reflexive candidates, role conflicts by tiebreaker), and selects a pair: the controlling side
- * nominates the best one that worked with use-candidate, the controlled side takes the peer's nomination and sends on
- * the best working pair until then. the selected pair is kept alive with a check every 2.5 s; nothing heard on it for
- * 3 s is [State.Disconnected] (another working pair takes over), 8 s of that [State.Failed]
+ * these; their related address is masked, never the turn-mapped one), pairs them with the peer's, checks pairs every
+ * [PACING_MS] by priority with triggered checks first, answers the peer's checks (peer reflexive candidates, role
+ * conflicts by tiebreaker), and selects a pair: the controlling side nominates the best one that worked with
+ * use-candidate, the controlled side takes the peer's nomination and sends on the best working pair until then. the
+ * selected pair is kept alive with a check every 2.5 s; nothing heard on it for 3 s is [State.Disconnected] (another
+ * working pair takes over), 8 s of that [State.Failed]
  */
 class IceAgent(
     private val loop: EventLoop,
@@ -251,7 +252,7 @@ class IceAgent(
                     priority = IceCandidate.priority(IceCandidate.Type.Relay, localPreference(socket.ipv6, index)),
                     address = relayed,
                     type = IceCandidate.Type.Relay,
-                    related = mapped,
+                    related = IceCandidate.maskedRelated(socket.ipv6),
                 )
                 source.candidate = candidate
                 relays += source

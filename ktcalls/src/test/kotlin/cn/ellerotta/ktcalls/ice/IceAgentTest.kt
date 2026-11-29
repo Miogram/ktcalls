@@ -26,6 +26,7 @@ class IceAgentTest {
     private inner class Side(val name: String, network: UdpNetwork, controlling: Boolean, relayOnly: Boolean = false, seed: Long) {
         val states = ArrayList<IceAgent.State>()
         val candidates = ArrayList<IceCandidate>()
+        val lines = ArrayList<String>()
         val packets = ArrayList<String>()
         var pair: Pair<IceCandidate.Type, IceCandidate.Type>? = null
         var peer: Side? = null
@@ -35,6 +36,7 @@ class IceAgentTest {
                 candidates += candidate
                 // trickled over the signaling as sdp text, 100 ms later
                 val line = candidate.toSdp(agent.localUfrag)
+                lines += line
                 if (signal) loop.schedule(100) { peer?.agent?.addRemoteCandidate(IceCandidate.parse(line)!!) }
             }
 
@@ -106,6 +108,10 @@ class IceAgentTest {
         assertTrue(loop.advanceUntil(5_000) { connected(a, b) })
         assertEquals("only relayed candidates are told", setOf(IceCandidate.Type.Relay), a.candidates.map { it.type }.toSet())
         assertEquals(IceCandidate.Type.Relay to IceCandidate.Type.Relay, a.pair)
+        // the relay's related address is masked: the turn server's mapped address is the device's own public one
+        val told = a.lines + b.lines
+        assertTrue(told.toString(), told.isNotEmpty() && told.all { " typ relay raddr 0.0.0.0 rport 0 " in it })
+        assertTrue(told.toString(), told.none { "198.51.100.1" in it || "198.51.100.2" in it })
         val before = turn.relayedOut
         exchange(a, b)
         assertTrue(turn.relayedOut >= before + 2)
@@ -121,6 +127,9 @@ class IceAgentTest {
         val b = Side("b", hostB, controlling = false, seed = 8)
         connect(a, b)
         assertTrue(loop.advanceUntil(10_000) { connected(a, b) })
+        // with p2p allowed too, a relay candidate never carries the mapped address
+        val relays = (a.lines + b.lines).filter { " typ relay " in it }
+        assertTrue(relays.toString(), relays.isNotEmpty() && relays.all { " raddr 0.0.0.0 rport 0 " in it })
         assertTrue(a.pair.toString(), a.pair!!.first == IceCandidate.Type.Relay || a.pair!!.second == IceCandidate.Type.Relay)
         exchange(a, b)
     }
@@ -204,10 +213,10 @@ class IceAgentTest {
         assertNull("mdns", IceCandidate.parse("candidate:4 1 udp 2122260223 4b1c4d2e-aaaa.local 54321 typ host generation 0"))
         assertNull("tcp", IceCandidate.parse("candidate:5 1 tcp 1518280447 198.51.100.7 9 typ host tcptype active generation 0"))
         assertNull("component 2", IceCandidate.parse("candidate:6 2 udp 2122260222 198.51.100.7 50001 typ host generation 0"))
-        // ours round trip
-        val ours = IceCandidate("31", IceCandidate.priority(IceCandidate.Type.Relay, 64000), InetSocketAddress(ip("203.0.113.5"), 50001), IceCandidate.Type.Relay, InetSocketAddress(ip("198.51.100.7"), 40000))
+        // ours round trip: a relay candidate as the agent tells it, its related address masked
+        val ours = IceCandidate("31", IceCandidate.priority(IceCandidate.Type.Relay, 64000), InetSocketAddress(ip("203.0.113.5"), 50001), IceCandidate.Type.Relay, InetSocketAddress(ip("0.0.0.0"), 0))
         val line = ours.toSdp("UFRG")
-        assertEquals("candidate:31 1 udp 16384255 203.0.113.5 50001 typ relay raddr 198.51.100.7 rport 40000 generation 0 ufrag UFRG network-cost 10", line)
+        assertEquals("candidate:31 1 udp 16384255 203.0.113.5 50001 typ relay raddr 0.0.0.0 rport 0 generation 0 ufrag UFRG network-cost 10", line)
         assertEquals(ours, IceCandidate.parse(line))
         assertNotNull(IceCandidate.literal("10.0.0.1"))
         assertNull(IceCandidate.literal("example.org"))
