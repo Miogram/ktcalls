@@ -18,6 +18,21 @@ import java.util.concurrent.TimeUnit
 class GroupCall(context: Context, listener: Listener) {
     enum class State { Connecting, Connected, Reconnecting, Failed }
 
+    /** the steps of the connection, each told once as it happens, for the app's timing of a join */
+    enum class Step {
+        /** ice found a working path to the sfu */
+        IceConnected,
+
+        /** dtls done, the srtp keys agreed */
+        Secured,
+
+        /** the platform's microphone and player started */
+        AudioStarted,
+
+        /** the first audio packet of a participant came in */
+        FirstAudio,
+    }
+
     /** a level of the last 100 ms: ssrc 0 is the own microphone; level 0..1, voice from the extension's v bit (own: our voice detection) */
     class Level(val ssrc: Long, val level: Float, val voice: Boolean)
 
@@ -29,6 +44,9 @@ class GroupCall(context: Context, listener: Listener) {
 
         /** audio from an ssrc not given in [setSources], once per ssrc */
         fun onUnknownSource(ssrc: Long)
+
+        /** a [Step] of the connection, once each */
+        fun onStep(step: Step) = Unit
     }
 
     private val worker = Executors.newSingleThreadScheduledExecutor { Thread(it, "ktcalls-group") }

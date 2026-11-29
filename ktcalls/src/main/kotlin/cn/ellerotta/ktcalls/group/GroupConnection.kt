@@ -17,13 +17,15 @@ import cn.ellerotta.ktcalls.rtp.RtpPacket
 import cn.ellerotta.ktcalls.srtp.SrtpContext
 import cn.ellerotta.ktcalls.srtp.SrtpProfile
 import java.security.SecureRandom
+import java.util.EnumSet
 
 /**
  * the media of one group voice chat against telegram's sfu, everything but the audio threads on [loop]: our host
  * candidates check the sfu's (an ice-lite peer, so we control and nominate), dtls in the role the sfu's fingerprint
  * setup leaves us agrees the srtp keys, our opus goes out under [ssrc] with the audio level extension (nothing while
  * muted), every participant's stream is demultiplexed by ssrc and mixed ([GroupAudioMixer]). connected means dtls done
- * on a working ice path; a break shorter than 2 s is not reported, 20 s without a connection or a dtls failure fail
+ * on a working ice path; a break shorter than 2 s is not reported, 20 s without a connection or a dtls failure fail.
+ * the steps of a join (ice, dtls, the platform's audio, the first audio in) are told once each for the app's timing
  */
 internal class GroupConnection(
     private val listener: GroupCall.Listener,
@@ -65,6 +67,7 @@ internal class GroupConnection(
     private var levelsTimer: Cancellable? = null
     private var ownLevel = 0f
     private var ownVoice = false
+    private val steps = EnumSet.noneOf(GroupCall.Step::class.java)
 
     /** the sfu's answer; a later one (a rejoin) starts dtls over against the new endpoint */
     fun connect(answer: GroupAnswer.Rtc) {
@@ -116,6 +119,10 @@ internal class GroupConnection(
         if (state == GroupCall.State.Connected && levelsTimer == null) levels()
     }
 
+    private fun step(step: GroupCall.Step) {
+        if (!stopped && steps.add(step)) listener.onStep(step)
+    }
+
     // the 20 s watchdog and the release of silent streams, once a second
     private fun watch() {
         watchdog = loop.schedule(WATCH_INTERVAL) {
@@ -145,6 +152,7 @@ internal class GroupConnection(
         override fun onStateChanged(state: IceAgent.State) {
             when (state) {
                 IceAgent.State.Connected -> {
+                    step(GroupCall.Step.IceConnected)
                     connectionChanged(true)
                     startSecurity()
                 }
@@ -185,6 +193,7 @@ internal class GroupConnection(
                 srtpSend = send
                 srtpReceive = receive
                 secured = true
+                step(GroupCall.Step.Secured)
                 if (iceConnected) report(GroupCall.State.Connected)
                 startAudio()
             }
@@ -220,6 +229,7 @@ internal class GroupConnection(
                 val packet = RtpPacket.parse(plain) ?: return
                 if (packet.payloadType != OPUS_PAYLOAD_TYPE || (packet.ssrc.toLong() and 0xffffffffL) == ssrc) return
                 mixer.receive(packet, loop.now())
+                step(GroupCall.Step.FirstAudio)
             }
         }
     }
@@ -237,6 +247,7 @@ internal class GroupConnection(
             val packets = if (silent) emptyList() else runCatching { opusEncoder?.encode(pcm) }.getOrNull().orEmpty()
             loop.post { captured(dbov, voice, silent, packets) }
         }, playout = { mixer.mix(loop.now()) })
+        step(GroupCall.Step.AudioStarted)
     }
 
     private fun captured(dbov: Int, voice: Boolean, silent: Boolean, packets: List<ByteArray>) {

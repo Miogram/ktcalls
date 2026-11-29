@@ -32,6 +32,7 @@ class GroupConnectionTest {
         val states: MutableList<GroupCall.State> = Collections.synchronizedList(ArrayList())
         val levels: MutableList<List<GroupCall.Level>> = Collections.synchronizedList(ArrayList())
         val unknown: MutableList<Long> = Collections.synchronizedList(ArrayList())
+        val steps: MutableList<GroupCall.Step> = Collections.synchronizedList(ArrayList())
 
         override fun onStateChanged(state: GroupCall.State) {
             states += state
@@ -43,6 +44,10 @@ class GroupConnectionTest {
 
         override fun onUnknownSource(ssrc: Long) {
             unknown += ssrc
+        }
+
+        override fun onStep(step: GroupCall.Step) {
+            steps += step
         }
     }
 
@@ -161,6 +166,16 @@ class GroupConnectionTest {
         Thread.sleep(400)
         assertEquals("no levels after stop", levels, member.events.levels.size)
         assertEquals(states, member.events.states.size)
+    }
+
+    @Test
+    fun theStepsOfAJoinAreToldOnceEachInOrder() = join { member ->
+        assertTrue("connected", waitFor(10) { member.connected })
+        member.sfu.speak(LOUD, 1000, AudioLevel(10, voice = true))
+        assertTrue("heard", waitFor(5) { member.played(1000) > 5 })
+        Thread.sleep(200)
+        val steps = synchronized(member.events.steps) { member.events.steps.toList() }
+        assertEquals(listOf(GroupCall.Step.IceConnected, GroupCall.Step.Secured, GroupCall.Step.AudioStarted, GroupCall.Step.FirstAudio), steps)
     }
 
     @Test
