@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- licence: ktcalls is free software under the gnu general public license, version 3 only (`GPL-3.0-only`): the `LICENSE` file, a licence section in the readme and the licence in the published pom (journal 0007)
 - voice chats: `GroupCall.Listener.onStep` tells each step of a join once (`IceConnected`, `Secured`, `AudioStarted`, `FirstAudio`), for the app's timing of how long joining takes (journal 0006, miogram's journal 1141)
 
 ## [0.2.1] - 2026-11-29

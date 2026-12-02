@@ -1,5 +1,7 @@
 # ktcalls
 
+[![licence: gpl-3.0-only](https://img.shields.io/badge/licence-GPL--3.0--only-475d92)](LICENSE)
+
 telegram's 1:1 call protocol (library version 10.0.0) as a webrtc peer in kotlin for android (minSdk 31), with no
 native code and no google webrtc: the media path is kotlin on the platform's audio recorder, player and opus codec,
 and bouncy castle's dtls 1.2
@@ -58,3 +60,10 @@ split are miogram's
 
 commits: one lowercase conventional commit subject per change, `type(scope): subject (journal NNNN)`, a journal in
 `docs/journal/NNNN-*.md` and a line in `CHANGELOG.md`
+
+## licence
+
+ktcalls is free software under the [gnu general public license, version 3 only](LICENSE) (`GPL-3.0-only`). an
+app that ships ktcalls is a combined work and must be distributed under terms compatible with the gpl version 3,
+with its corresponding source. code under the gpl version 2 "or later" may be combined with it (used under
+version 3); code under "gpl version 2 only" may not. bouncy castle's mit licence is compatible

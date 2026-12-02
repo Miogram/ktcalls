@@ -38,6 +38,15 @@ afterEvaluate {
         publications {
             create<MavenPublication>("release") {
                 from(components["release"])
+                pom {
+                    licenses {
+                        license {
+                            name.set("GNU General Public License v3.0 only")
+                            url.set("https://www.gnu.org/licenses/gpl-3.0.txt")
+                            distribution.set("repo")
+                        }
+                    }
+                }
             }
         }
     }
