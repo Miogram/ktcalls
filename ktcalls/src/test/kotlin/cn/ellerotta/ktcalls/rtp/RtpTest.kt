@@ -63,6 +63,20 @@ class RtpTest {
     }
 
     @Test
+    fun videoFeedbackRoundTrips() {
+        // 65534 and 65535 then 0, 1 and 17 across the wrap: one pid with its bitmask, then 17's own pair
+        val nack = RtcpPacket.nack(7, 0x0a0b0c0d, listOf(65534, 65535, 0, 1, 17))
+        assertEquals("81cd0004" + "00000007" + "0a0b0c0d" + "fffe0007" + "00110000", nack.toHex())
+        assertEquals(listOf<RtcpPacket>(RtcpPacket.Nack(7, 0x0a0b0c0d, listOf(65534, 65535, 0, 1, 17))), RtcpPacket.parse(nack))
+        assertEquals(listOf<RtcpPacket>(RtcpPacket.KeyFrameRequest(7, 9)), RtcpPacket.parse(RtcpPacket.pli(7, 9)))
+        // a full intra request names its media in the fci; a receiver report before it in one compound packet
+        val fir = hex("84ce0004" + "00000007" + "00000000" + "0000002a" + "05000000")
+        assertEquals(listOf<RtcpPacket>(RtcpPacket.KeyFrameRequest(7, 42)), RtcpPacket.parse(fir))
+        val compound = RtcpPacket.compound(5, "x", null, null) + RtcpPacket.pli(5, 6)
+        assertEquals(listOf(RtcpPacket.ReceiverReport(5, emptyList()), RtcpPacket.KeyFrameRequest(5, 6)), RtcpPacket.parse(compound))
+    }
+
+    @Test
     fun receiveStatisticsCountLossesAcrossAWrap() {
         val stats = ReceiveStatistics(48_000)
         var lostSoFar = 0

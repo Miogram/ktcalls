@@ -1,6 +1,7 @@
 package cn.ellerotta.ktcalls.sdp
 
 import cn.ellerotta.ktcalls.ice.IceCandidate
+import cn.ellerotta.ktcalls.video.VideoCodec
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -112,16 +113,144 @@ class SdpTest {
         assertEquals(1234567890L, back.ssrc)
     }
 
+    // the video section tgcalls' reference engine adds by AddTrack once the camera is on: vp8 and rtx, h.264 in three
+    // profiles and modes, h.265, the orientation extension among others
+    private val videoSection = """
+        m=video 9 UDP/TLS/RTP/SAVPF 96 97 102 103 127 125 35
+        c=IN IP4 0.0.0.0
+        a=rtcp:9 IN IP4 0.0.0.0
+        a=ice-ufrag:Kq4h
+        a=ice-pwd:3pRwqgOe5UBn4X1ZhbCuyx0J
+        a=fingerprint:sha-256 5D:7F:84:21:45:39:5C:AD:50:2A:43:A6:C4:B5:5E:67:2E:4D:0A:BC:9F:8D:39:29:06:29:3A:2B:F7:3C:A1:01
+        a=setup:actpass
+        a=mid:2
+        a=extmap:14 urn:ietf:params:rtp-hdrext:toffset
+        a=extmap:13 urn:3gpp:video-orientation
+        a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01
+        a=sendrecv
+        a=msid:0 1
+        a=rtcp-mux
+        a=rtcp-rsize
+        a=rtpmap:96 VP8/90000
+        a=rtcp-fb:96 goog-remb
+        a=rtcp-fb:96 transport-cc
+        a=rtcp-fb:96 nack pli
+        a=rtpmap:97 rtx/90000
+        a=fmtp:97 apt=96
+        a=rtpmap:102 H264/90000
+        a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42001f
+        a=rtpmap:103 rtx/90000
+        a=fmtp:103 apt=102
+        a=rtpmap:127 H264/90000
+        a=fmtp:127 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
+        a=rtpmap:125 H264/90000
+        a=fmtp:125 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c1f
+        a=rtpmap:35 H265/90000
+        a=ssrc-group:FID 1111 2222
+        a=ssrc:1111 cname:4TOk42mSjXCkVIa6
+        a=ssrc:1111 msid:0 1
+        a=ssrc:2222 cname:4TOk42mSjXCkVIa6
+    """.trimIndent().replace("\n", "\r\n") + "\r\n"
+
+    private fun videoOffer(direction: String = "sendrecv") = SessionDescription.parse(
+        webrtcOffer.replace("a=group:BUNDLE 0 1", "a=group:BUNDLE 0 1 2") + videoSection.replace("a=sendrecv", "a=$direction"),
+    )!!
+
     @Test
-    fun videoAndOtherSectionsAreRejected() {
-        val withVideo = webrtcOffer.replace("a=group:BUNDLE 0 1", "a=group:BUNDLE 0 1 2") +
-            "m=video 9 UDP/TLS/RTP/SAVPF 96 97\r\nc=IN IP4 0.0.0.0\r\na=mid:2\r\na=rtpmap:96 VP8/90000\r\na=sendrecv\r\n"
-        val offer = SessionDescription.parse(withVideo)!!
+    fun aPeersVideoSectionIsReadForTheCodecsWeTake() {
+        val video = RemoteDescription.of(videoOffer())!!.video.single()
+        assertEquals("2", video.mid)
+        assertEquals(2, video.index)
+        assertEquals("sendrecv", video.direction)
+        // h.264 constrained baseline in mode 1 first, then vp8; mode 0, high profile, rtx and h.265 left
+        assertEquals(listOf(127 to VideoCodec.H264, 96 to VideoCodec.VP8), video.formats.map { it.payloadType to it.codec })
+        assertEquals("level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f", video.formats[0].fmtp)
+        assertEquals(13, video.orientationId)
+        assertEquals(1111L, video.ssrc)
+    }
+
+    @Test
+    fun withTheCameraOffTheVideoIsTakenToReceive() {
+        val offer = videoOffer()
+        val answer = SessionDescription.parse(SdpWriter.answer(offer, RemoteDescription.of(offer)!!, local, "active"))!!
+        assertEquals("BUNDLE 0 1 2", answer.sessionAttribute("group"))
+        val video = answer.media[2]
+        assertEquals(9, video.port)
+        assertEquals("2", video.mid)
+        assertEquals(listOf("127", "96"), video.formats)
+        assertTrue(video.has("recvonly"))
+        assertEquals(listOf("13 urn:3gpp:video-orientation"), video.values("extmap"))
+        assertEquals(listOf("127 ccm fir", "127 nack", "127 nack pli", "96 ccm fir", "96 nack", "96 nack pli"), video.values("rtcp-fb"))
+        assertTrue("no rtx, so the peer resends on its own ssrc", video.values("rtpmap").none { "rtx" in it })
+        assertTrue(video.values("ssrc").isEmpty())
+        assertEquals("active", video.attribute("setup"))
+    }
+
+    @Test
+    fun withTheCameraOnOurVideoGoesOnTheSectionThePeerTakesVideoOn() {
+        val camera = local.copy(videoSsrc = 777L)
+        val offer = videoOffer()
+        val remote = RemoteDescription.of(offer)!!
+        assertEquals("2", SdpWriter.videoSendMid(remote, current = null, wanted = true))
+        assertNull(SdpWriter.videoSendMid(remote, current = null, wanted = false))
+        val answer = SessionDescription.parse(SdpWriter.answer(offer, remote, camera, "active", videoSendMid = "2"))!!
+        val video = answer.media[2]
+        assertTrue(video.has("sendrecv"))
+        assertEquals("0 1", video.attribute("msid"))
+        assertEquals(listOf("777 cname:miogram", "777 msid:0 1"), video.values("ssrc"))
+        assertEquals(listOf(Line.Video("2", remote.video[0].formats, 13, send = true)), SdpWriter.answeredLines(offer, remote, "2").filterIsInstance<Line.Video>())
+        // a peer that only receives there gets our video send only; one that only sends cannot take ours
+        val receiving = videoOffer("recvonly")
+        val toReceiving = SessionDescription.parse(SdpWriter.answer(receiving, RemoteDescription.of(receiving)!!, camera, "active", videoSendMid = "2"))!!
+        assertTrue(toReceiving.media[2].has("sendonly"))
+        val sending = videoOffer("sendonly")
+        assertNull(SdpWriter.videoSendMid(RemoteDescription.of(sending)!!, current = "2", wanted = true))
+        val toSending = SessionDescription.parse(SdpWriter.answer(sending, RemoteDescription.of(sending)!!, camera, "active"))!!
+        assertTrue(toSending.media[2].has("recvonly"))
+    }
+
+    @Test
+    fun otherSectionsAreRejected() {
+        val withText = webrtcOffer.replace("a=group:BUNDLE 0 1", "a=group:BUNDLE 0 1 2") +
+            "m=text 9 UDP/TLS/RTP/SAVPF 98\r\nc=IN IP4 0.0.0.0\r\na=mid:2\r\na=rtpmap:98 t140/1000\r\na=sendrecv\r\n"
+        val offer = SessionDescription.parse(withText)!!
         val answer = SessionDescription.parse(SdpWriter.answer(offer, RemoteDescription.of(offer)!!, local, "active"))!!
         assertEquals(3, answer.media.size)
         assertTrue(answer.media[2].rejected)
         assertEquals("2", answer.media[2].mid)
         assertEquals("BUNDLE 0 1", answer.sessionAttribute("group"))
+        // a video section without a codec we take is refused too
+        val h265Only = SessionDescription.parse(
+            webrtcOffer.replace("a=group:BUNDLE 0 1", "a=group:BUNDLE 0 1 2") + "m=video 9 UDP/TLS/RTP/SAVPF 35\r\nc=IN IP4 0.0.0.0\r\na=mid:2\r\na=rtpmap:35 H265/90000\r\na=sendrecv\r\n",
+        )!!
+        assertTrue(SessionDescription.parse(SdpWriter.answer(h265Only, RemoteDescription.of(h265Only)!!, local, "active"))!!.media[2].rejected)
+    }
+
+    @Test
+    fun ourVideoOfferAndTheLinesItsAnswerAgrees() {
+        val lines = SdpWriter.initialLines(video = true)
+        val offer = SessionDescription.parse(SdpWriter.offer(local.copy(videoSsrc = 777L), lines))!!
+        assertEquals("BUNDLE 0 1 2", offer.sessionAttribute("group"))
+        val video = RemoteDescription.of(offer)!!.video.single()
+        assertEquals(listOf(100 to VideoCodec.H264, 96 to VideoCodec.VP8), video.formats.map { it.payloadType to it.codec })
+        assertEquals("sendrecv", video.direction)
+        assertEquals(3, video.orientationId)
+        assertEquals(777L, video.ssrc)
+        // the peer answers taking our video to receive, vp8 only
+        val peer = LocalParameters("Zz9y", "y".repeat(24), "CC:DD", 42L, "peer", 7, 1)
+        val answer = SessionDescription.parse(SdpWriter.answer(offer, RemoteDescription.of(offer)!!, peer, "active").replace("a=rtpmap:100 H264/90000\r\n", "").replace(" 100 96", " 96"))!!
+        val agreed = SdpWriter.agreedLines(lines, answer)
+        assertEquals(Line.Video("2", listOf(SdpWriter.VIDEO_FORMATS[1]), 3, send = true), agreed[2])
+        // a re-offer writes the agreed lines again, our camera off: the section stays, receive only
+        val again = SessionDescription.parse(SdpWriter.offer(local, agreed.map { if (it is Line.Video) it.copy(send = false) else it }))!!
+        assertEquals(listOf("0", "1", "2"), again.media.map { it.mid })
+        assertTrue(again.media[2].has("recvonly"))
+        assertEquals(listOf("96"), again.media[2].formats)
+        // a peer that rejects the section, or will not receive on it, leaves our camera on none
+        val rejected = SessionDescription.parse(SdpWriter.answer(offer, RemoteDescription.of(offer)!!, peer, "active").replace("m=video 9 ", "m=video 0 "))!!
+        assertEquals(Line.Rejected("2", "video", "UDP/TLS/RTP/SAVPF", "100"), SdpWriter.agreedLines(lines, rejected)[2])
+        val inactive = SessionDescription.parse(SdpWriter.answer(offer, RemoteDescription.of(offer)!!, peer, "active").replace("a=recvonly", "a=inactive"))!!
+        assertFalse((SdpWriter.agreedLines(lines, inactive)[2] as Line.Video).send)
     }
 
     @Test

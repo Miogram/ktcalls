@@ -127,19 +127,33 @@ data class ReportBlock(
     val delaySinceLastSr: Long,
 )
 
-/** the parts of a compound rtcp packet this engine reads: sender report times and the report blocks about us */
+/**
+ * the parts of a compound rtcp packet this engine reads: sender report times, the report blocks about us and the video
+ * feedback (rfc 4585 generic nacks and picture loss, rfc 5104 full intra requests)
+ */
 sealed interface RtcpPacket {
     data class SenderReport(val ssrc: Int, val ntp: Long, val rtpTimestamp: Long, val packets: Long, val octets: Long, val blocks: List<ReportBlock>) : RtcpPacket
     data class ReceiverReport(val ssrc: Int, val blocks: List<ReportBlock>) : RtcpPacket
     data class Bye(val ssrcs: List<Int>) : RtcpPacket
+
+    /** the [sequences] of [media]'s packets the sender of the nack misses */
+    data class Nack(val sender: Int, val media: Int, val sequences: List<Int>) : RtcpPacket
+
+    /** a key frame asked of [media]: a picture loss indication, or a full intra request naming it */
+    data class KeyFrameRequest(val sender: Int, val media: Int) : RtcpPacket
 
     companion object {
         private const val SR = 200
         private const val RR = 201
         private const val SDES = 202
         private const val BYE = 203
+        private const val RTPFB = 205
+        private const val PSFB = 206
+        private const val FMT_NACK = 1
+        private const val FMT_PLI = 1
+        private const val FMT_FIR = 4
 
-        /** the sender and receiver reports and byes of a compound packet; other kinds are skipped */
+        /** the reports, byes and video feedback of a compound packet; other kinds are skipped */
         fun parse(bytes: ByteArray): List<RtcpPacket> {
             val out = ArrayList<RtcpPacket>()
             val buffer = ByteBuffer.wrap(bytes)
@@ -175,6 +189,28 @@ sealed interface RtcpPacket {
                     )
                     RR -> if (length >= 8) out += ReceiverReport(buffer.getInt(at + 4), blocks(at + 8))
                     BYE -> out += Bye((0 until count).filter { at + 4 + 4 * it + 4 <= at + length }.map { buffer.getInt(at + 4 + 4 * it) })
+                    RTPFB -> if (count == FMT_NACK && length >= 16) {
+                        val sequences = ArrayList<Int>()
+                        var fci = at + 12
+                        while (fci + 4 <= at + length) {
+                            val pid = RtpPacket.u16(bytes, fci)
+                            val blp = RtpPacket.u16(bytes, fci + 2)
+                            sequences += pid
+                            for (bit in 0 until 16) if (blp and (1 shl bit) != 0) sequences += (pid + bit + 1) and 0xffff
+                            fci += 4
+                        }
+                        out += Nack(buffer.getInt(at + 4), buffer.getInt(at + 8), sequences)
+                    }
+                    PSFB -> when {
+                        count == FMT_PLI && length >= 12 -> out += KeyFrameRequest(buffer.getInt(at + 4), buffer.getInt(at + 8))
+                        count == FMT_FIR && length >= 20 -> {
+                            var fci = at + 12
+                            while (fci + 8 <= at + length) {
+                                out += KeyFrameRequest(buffer.getInt(at + 4), buffer.getInt(fci))
+                                fci += 8
+                            }
+                        }
+                    }
                 }
                 at += length
             }
@@ -210,6 +246,27 @@ sealed interface RtcpPacket {
                 .putInt(ssrc).put(1).put(name.size.toByte()).put(name)
             return report.array() + sdes.array()
         }
+
+        /** a reduced-size generic nack (rfc 4585 6.2.1, rfc 5506) from [sender] for [media]'s [sequences], as few pid and bitmask pairs as they fit in */
+        fun nack(sender: Int, media: Int, sequences: List<Int>): ByteArray {
+            val pairs = ArrayList<Pair<Int, Int>>()
+            for (seq in sequences.distinct().sortedBy { (it - sequences[0]) and 0xffff }) {
+                val last = pairs.lastOrNull()
+                val offset = if (last == null) -1 else ((seq - last.first) and 0xffff) - 1
+                if (last != null && offset in 0 until 16) pairs[pairs.size - 1] = last.first to (last.second or (1 shl offset)) else pairs += seq to 0
+            }
+            val buffer = ByteBuffer.allocate(12 + 4 * pairs.size)
+                .put((0x80 or FMT_NACK).toByte()).put(RTPFB.toByte()).putShort((2 + pairs.size).toShort())
+                .putInt(sender).putInt(media)
+            pairs.forEach { (pid, blp) -> buffer.putShort(pid.toShort()).putShort(blp.toShort()) }
+            return buffer.array()
+        }
+
+        /** a reduced-size picture loss indication (rfc 4585 6.3.1) from [sender] for [media] */
+        fun pli(sender: Int, media: Int): ByteArray = ByteBuffer.allocate(12)
+            .put((0x80 or FMT_PLI).toByte()).put(PSFB.toByte()).putShort(2)
+            .putInt(sender).putInt(media)
+            .array()
     }
 }
 

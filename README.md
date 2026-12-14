@@ -3,16 +3,19 @@
 [![licence: gpl-3.0-only](https://img.shields.io/badge/licence-GPL--3.0--only-475d92)](LICENSE)
 
 telegram's 1:1 call protocol (library version 10.0.0) as a webrtc peer in kotlin for android (minSdk 31), with no
-native code and no google webrtc: the media path is kotlin on the platform's audio recorder, player and opus codec,
-and bouncy castle's dtls 1.2
+native code and no google webrtc: the media path is kotlin on the platform's audio recorder, player, opus codec and
+h.264 and vp8 video codecs, and bouncy castle's dtls 1.2
 
 - `KtCall`: the android wrapper an app drives (`KtCallConfig`, `RtcServer`)
-- `CallConnection`: negotiation, ice, dtls-srtp, the data channel and audio of one call
+- `CallConnection`: negotiation (renegotiated as either side's camera turns on or off), ice, dtls-srtp, the data channel,
+  audio and video of one call
 - `SignalingConnection`, `SignalingCrypto`: the encrypted, acked signaling telegram's apps exchange through
   `phone.sendSignalingData`; `SignalingMessage`: its json
 - the media path: `srtp/` (srtp and srtcp), `rtp/` (rtp, rtcp, the adaptive jitter buffer), `stun/` (stun and a turn
   client), `ice/` (the ice agent), `dtls/` (dtls-srtp on bctls), `sctp/` (the data channel over a minimal sctp),
-  `sdp/` (a webrtc peer's sdp), `audio/`, `net/`, `android/` (the recorder, player and `MediaCodec` opus)
+  `sdp/` (a webrtc peer's sdp), `audio/`, `video/` (h.264 and vp8 in rtp, the frames put together with nacks and key
+  frame requests, the paced sender), `net/`, `android/` (the recorder, player and `MediaCodec` opus; `VideoInput`, the
+  camera's way into the encoder, and the `MediaCodec` video codecs)
 - `group/`: a member of telegram's voice chats against its sfu (`GroupCall`, the android wrapper; `GroupConnection`,
   `GroupAudioMixer`, `GroupJoinPayload`)
 - `stream/`: the parts of telegram's stream mode (live streams) and their player (`BroadcastPart`, `OggOpus`,

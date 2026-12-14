@@ -1,5 +1,6 @@
 package cn.ellerotta.ktcalls
 
+import cn.ellerotta.ktcalls.video.VideoState
 import org.json.JSONException
 import org.json.JSONObject
 
@@ -14,8 +15,11 @@ sealed interface SignalingMessage {
     /** a candidate line without its `a=`, `{"@type":"candidate","sdp":…,"mid":…,"mline":…}` */
     data class Candidate(val sdp: String, val mid: String, val mline: Int) : SignalingMessage
 
-    /** whether the microphone is off and the battery low, `{"@type":"MediaState",…}`; video stays inactive in a voice call */
-    data class MediaState(val muted: Boolean, val lowBattery: Boolean = false, val videoActive: Boolean = false) : SignalingMessage
+    /**
+     * whether the microphone is off and the battery low, and the camera's state, `{"@type":"MediaState",…}`; the
+     * rotation stays 0, the frames carry theirs in the video orientation extension
+     */
+    data class MediaState(val muted: Boolean, val lowBattery: Boolean = false, val video: VideoState = VideoState.Inactive) : SignalingMessage
 
     fun encode(): ByteArray {
         val json = JSONObject()
@@ -25,7 +29,7 @@ sealed interface SignalingMessage {
             is MediaState -> json.put(TYPE, "MediaState")
                 .put("muted", muted)
                 .put("lowBattery", lowBattery)
-                .put("videoState", if (videoActive) "active" else "inactive")
+                .put("videoState", video.json)
                 .put("videoRotation", 0)
                 .put("screencastState", "inactive")
         }
@@ -45,7 +49,8 @@ sealed interface SignalingMessage {
                 "MediaState" -> MediaState(
                     muted = json.optBoolean("muted", false),
                     lowBattery = json.optBoolean("lowBattery", false),
-                    videoActive = json.optString("videoState") == "active",
+                    // a screen shared goes out as the camera does, and stands for it
+                    video = VideoState.of(json.optString("screencastState")).takeIf { it != VideoState.Inactive } ?: VideoState.of(json.optString("videoState")),
                 )
                 else -> null
             }

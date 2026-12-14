@@ -1,5 +1,6 @@
 package cn.ellerotta.ktcalls
 
+import cn.ellerotta.ktcalls.video.VideoState
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import org.json.JSONObject
@@ -26,11 +27,22 @@ class SignalingMessageTest {
             SignalingMessage.decode("""{"@type": "candidate", "mid": "0", "mline": 0, "sdp": "candidate:2 1 udp 1 203.0.113.9 3478 typ relay raddr 0.0.0.0 rport 0"}""".toByteArray()),
         )
         assertEquals(
-            SignalingMessage.MediaState(muted = true, lowBattery = false, videoActive = false),
+            SignalingMessage.MediaState(muted = true, lowBattery = false, video = VideoState.Inactive),
             SignalingMessage.decode("""{"@type": "MediaState", "lowBattery": false, "muted": true, "screencastState": "inactive", "videoRotation": 0, "videoState": "inactive"}""".toByteArray()),
         )
         // tgcalls reads absent fields as false and inactive
         assertEquals(SignalingMessage.MediaState(muted = false), SignalingMessage.decode("""{"@type":"MediaState"}""".toByteArray()))
+    }
+
+    @Test
+    fun theCamerasStateIsReadWithAScreenStandingForIt() {
+        fun video(json: String) = (SignalingMessage.decode(json.toByteArray()) as SignalingMessage.MediaState).video
+        assertEquals(VideoState.Active, video("""{"@type": "MediaState", "muted": false, "videoState": "active", "screencastState": "inactive"}"""))
+        assertEquals(VideoState.Suspended, video("""{"@type": "MediaState", "muted": false, "videoState": "suspended"}"""))
+        assertEquals(VideoState.Active, video("""{"@type": "MediaState", "muted": false, "videoState": "inactive", "screencastState": "active"}"""))
+        assertEquals(VideoState.Inactive, video("""{"@type": "MediaState", "muted": false, "videoState": "sideways"}"""))
+        val paused = JSONObject(String(SignalingMessage.MediaState(muted = false, video = VideoState.Suspended).encode()))
+        assertEquals("suspended", paused.getString("videoState"))
     }
 
     @Test

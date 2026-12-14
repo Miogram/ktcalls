@@ -21,11 +21,21 @@ import cn.ellerotta.ktcalls.rtp.RtcpPacket
 import cn.ellerotta.ktcalls.rtp.RtpPacket
 import cn.ellerotta.ktcalls.rtp.SenderInfo
 import cn.ellerotta.ktcalls.sctp.SctpDataChannel
+import cn.ellerotta.ktcalls.sdp.Line
 import cn.ellerotta.ktcalls.sdp.LocalParameters
 import cn.ellerotta.ktcalls.sdp.RemoteDescription
 import cn.ellerotta.ktcalls.sdp.SdpWriter
 import cn.ellerotta.ktcalls.sdp.SessionDescription
 import cn.ellerotta.ktcalls.srtp.SrtpContext
+import cn.ellerotta.ktcalls.video.EncodedFrame
+import cn.ellerotta.ktcalls.video.ReceivedFrame
+import cn.ellerotta.ktcalls.video.VideoCodec
+import cn.ellerotta.ktcalls.video.VideoCodecs
+import cn.ellerotta.ktcalls.video.VideoDecoder
+import cn.ellerotta.ktcalls.video.VideoEncoder
+import cn.ellerotta.ktcalls.video.VideoReceiver
+import cn.ellerotta.ktcalls.video.VideoSender
+import cn.ellerotta.ktcalls.video.VideoState
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.InetSocketAddress
@@ -38,7 +48,14 @@ import java.security.SecureRandom
  * carries the data channel ([SctpDataChannel], the media state); opus ([OpusCodecs]) in rtp over srtp, a jitter buffer
  * before the speaker ([AudioDevice]), rtcp reports every 5 s. the caller offers at once and restarts ice at most every
  * 5 s after it failed; the callee answers. connected means dtls done on a working ice path; a break shorter than 2 s
- * is not reported, 20 s without a connection fail the call
+ * is not reported, 20 s without a connection fail the call.
+ *
+ * video ([VideoCodecs]): the m-lines both sides agreed ([Line]) are offered again in their order whenever the camera
+ * turns on or off, by either side once the caller's first offer was answered, as tgcalls' reference engine renegotiates:
+ * our camera goes on a video section the peer takes video on (its own, or a new one), off by sending on none. an offer
+ * that crosses ours is taken by the caller (ours dropped and made again) and ignored by the callee. the camera's frames
+ * go out through [VideoSender], the peer's come together in [VideoReceiver] with nacks and key frame requests, rtcp
+ * reports about video every second, and the bitrate follows the loss the peer reports
  */
 internal class CallConnection(
     private val config: KtCallConfig,
@@ -47,6 +64,7 @@ internal class CallConnection(
     private val network: UdpNetwork,
     private val audio: AudioDevice,
     private val codecs: OpusCodecs,
+    private val videoCodecs: VideoCodecs = VideoCodecs.None,
     private val wallClock: () -> Long = System::currentTimeMillis,
 ) {
     private val random = SecureRandom()
@@ -54,6 +72,7 @@ internal class CallConnection(
     private val records = JSONArray()
     private val startedAt = loop.now()
     private val ssrc = random.nextInt().toLong() and 0xffffffffL
+    private val videoSsrc = (random.nextInt().toLong() and 0xffffffffL).let { if (it == ssrc) it xor 1 else it }
     private val cname = token(16)
     private val sessionId = random.nextLong() and Long.MAX_VALUE
     private var version = 1
@@ -71,6 +90,10 @@ internal class CallConnection(
     private var candidateIndex = 0
     private val pendingLocal = ArrayList<IceCandidate>()
     private val pendingRemote = ArrayList<IceCandidate>()
+
+    // the m-lines both sides agreed, and those of our offer while it waits for its answer
+    private var lines: List<Line>? = null
+    private var offered: List<Line>? = null
 
     private var srtpSend: SrtpContext? = null
     private var srtpReceive: SrtpContext? = null
@@ -108,6 +131,31 @@ internal class CallConnection(
     private var received = 0
     private var watchdog: Cancellable? = null
 
+    private var videoWanted = false
+    private var videoPaused = false
+    private var videoRefused = false
+    private var remoteVideo = VideoState.Inactive
+    private var videoSender: VideoSender? = null
+    private var videoEncoder: VideoEncoder? = null
+    private var encoderCodec: VideoCodec? = null
+    private var bitrate = VideoSender.START_BITRATE
+    private var lastKeyFrameAsked = Long.MIN_VALUE / 4
+    private var videoDecoder: VideoDecoder? = null
+    private var decoderCodec: VideoCodec? = null
+    private var remoteSize: Pair<Int, Int>? = null
+    private var remoteRotation = 0
+    private var reportedFormat: Triple<Int, Int, Int>? = null
+    private var videoTimer: Cancellable? = null
+    private var framesDecoded = 0L
+    private val videoStatistics = ReceiveStatistics(VideoCodec.CLOCK_RATE)
+    private val videoReceiver = VideoReceiver(
+        codecOf = ::videoCodecOf,
+        orientationIds = { (lines.orEmpty() + offered.orEmpty()).mapNotNull { (it as? Line.Video)?.orientationId }.toSet() },
+        onFrame = ::onVideoFrame,
+        sendNack = { media, sequences -> sendFeedback(RtcpPacket.nack(ssrc.toInt(), media, sequences)) },
+        requestKeyFrame = { media -> sendFeedback(RtcpPacket.pli(ssrc.toInt(), media)) },
+    )
+
     fun start() {
         if (JSONObject(config.customParameters ?: "{}").optBoolean("network_use_mtproto", false)) record("network_use_mtproto is not supported")
         certificate = DtlsCertificate.generate(random)
@@ -133,6 +181,26 @@ internal class CallConnection(
         sendMediaState()
     }
 
+    /** turns our camera on or off: the video section it goes on is negotiated again, by an offer when the call allows one */
+    fun setVideo(on: Boolean) {
+        if (videoWanted == on) return
+        videoWanted = on
+        videoRefused = false
+        record(if (on) "camera on" else "camera off")
+        sendMediaState()
+        if (stopped || !::ice.isInitialized) return
+        videoChanged()
+        renegotiate()
+    }
+
+    /** the camera paused (the app in the background) or back: the peer is told, nothing is negotiated */
+    fun setVideoPaused(paused: Boolean) {
+        if (videoPaused == paused) return
+        videoPaused = paused
+        sendMediaState()
+        if (!paused) videoEncoder?.requestKeyFrame()
+    }
+
     /** ends the call and frees its media; what happened as json for `phone.saveCallDebug`, without addresses */
     fun stop(): String {
         if (!stopped) {
@@ -141,6 +209,10 @@ internal class CallConnection(
             if (audioStarted) audio.stop()
             encoder?.release()
             decoder?.release()
+            stopVideoEncoder()
+            videoDecoder?.release()
+            videoDecoder = null
+            videoTimer?.cancel()
             sctp?.close()
             dtls?.close()
             if (::ice.isInitialized) ice.close()
@@ -156,6 +228,12 @@ internal class CallConnection(
             .put("rtp_sent", packetsSent)
             .put("rtp_late", jitter.late)
             .put("rtp_lost", jitter.lost)
+            .put("video_packets_sent", videoSender?.packetsSent ?: 0)
+            .put("video_packets_resent", videoSender?.resent ?: 0)
+            .put("video_frames_received", videoReceiver.framesOut)
+            .put("video_frames_decoded", framesDecoded)
+            .put("video_nacks_sent", videoReceiver.nacksSent)
+            .put("video_key_frames_asked", videoReceiver.keyFramesAsked)
             .put("events", records)
             .toString()
     }
@@ -185,6 +263,7 @@ internal class CallConnection(
             val now = loop.now()
             if (!(iceConnected && secured) && !failed && now - lastDisconnectedAt > CONNECT_TIMEOUT) fail("connection timeout")
             if (secured && now - lastRtcp >= RTCP_INTERVAL) sendRtcp()
+            if (secured) sendVideoRtcp()
             signalBars(now)
             watch()
         }
@@ -238,25 +317,63 @@ internal class CallConnection(
                 val candidate = IceCandidate.parse(message.sdp) ?: return
                 if (remote == null) pendingRemote += candidate else ice.addRemoteCandidate(candidate)
             }
-            is SignalingMessage.MediaState -> listener.onRemoteMuted(message.muted)
+            is SignalingMessage.MediaState -> onMediaState(message)
         }
     }
 
-    private fun localParameters() = LocalParameters(ice.localUfrag, ice.localPassword, certificate.fingerprint, ssrc, cname, sessionId, version++)
+    private fun onMediaState(state: SignalingMessage.MediaState) {
+        listener.onRemoteMuted(state.muted)
+        if (state.video == remoteVideo) return
+        remoteVideo = state.video
+        listener.onRemoteVideo(state.video)
+    }
+
+    private fun localParameters() = LocalParameters(ice.localUfrag, ice.localPassword, certificate.fingerprint, ssrc, cname, sessionId, version++, videoSsrc)
 
     private fun sendOffer() {
+        val next = withVideoIntent(lines ?: SdpWriter.initialLines(video = false))
+        offered = next
         awaitingAnswer = true
-        candidateMid = "0"
-        candidateIndex = 0
-        send(SignalingMessage.Description(true, SdpWriter.offer(localParameters())))
+        candidateIndex = next.indexOfFirst { it !is Line.Rejected }.coerceAtLeast(0)
+        candidateMid = next[candidateIndex].mid
+        send(SignalingMessage.Description(true, SdpWriter.offer(localParameters(), next)))
         localDescriptionSent()
+    }
+
+    // [base] with our camera on one video section when it is on, on none when it is off: a section we already send on,
+    // else the first one there is, else a new one
+    private fun withVideoIntent(base: List<Line>): List<Line> {
+        if (!videoWanted) return base.map { if (it is Line.Video && it.send) it.copy(send = false) else it }
+        if (base.any { it is Line.Video && it.send }) return base
+        val reuse = base.indexOfFirst { it is Line.Video }
+        if (reuse >= 0) return base.mapIndexed { index, line -> if (index == reuse) (line as Line.Video).copy(send = true) else line }
+        var mid = base.size
+        while (base.any { it.mid == mid.toString() }) mid += 1
+        val orientation = base.firstNotNullOfOrNull { (it as? Line.Video)?.orientationId } ?: SdpWriter.ORIENTATION_ID
+        return base + Line.Video(mid.toString(), SdpWriter.VIDEO_FORMATS, orientation, send = true)
+    }
+
+    // an offer when what we want differs from what was agreed, once the call allows one: not while ours waits for its
+    // answer, and the callee not before the caller's first offer came
+    private fun renegotiate() {
+        if (stopped || failed || awaitingAnswer || videoRefused) return
+        if (!config.outgoing && remote == null) return
+        val agreed = lines ?: return
+        if (withVideoIntent(agreed) == agreed) return
+        record("renegotiation")
+        sendOffer()
     }
 
     private fun onOffer(sdp: String) {
         val parsed = SessionDescription.parse(sdp) ?: return record("offer not understood")
         val description = RemoteDescription.of(parsed) ?: return record("offer without opus audio")
-        // an offer that crosses ours: ours is dropped, as tgcalls' caller does
-        if (awaitingAnswer) record("colliding offer taken")
+        if (awaitingAnswer) {
+            // an offer that crosses ours: the caller drops its own and makes it again later, the callee keeps its own,
+            // as tgcalls' reference engine does
+            if (!config.outgoing) return record("colliding offer ignored")
+            record("colliding offer taken")
+            offered = null
+        }
         awaitingAnswer = false
         val previous = remote
         if (previous != null && previous.ufrag != description.ufrag) {
@@ -269,7 +386,9 @@ internal class CallConnection(
         acceptRemote(description)
         val setup = SdpWriter.answerSetup(description.setup, dtlsClient)
         if (dtlsClient == null) dtlsClient = setup == "active"
-        val answer = SdpWriter.answer(parsed, description, localParameters(), setup)
+        val sendMid = SdpWriter.videoSendMid(description, lines?.firstOrNull { it is Line.Video && it.send }?.mid, videoWanted)
+        val answer = SdpWriter.answer(parsed, description, localParameters(), setup, sendMid)
+        lines = SdpWriter.answeredLines(parsed, description, sendMid)
         SessionDescription.parse(answer)?.let { mine ->
             val group = mine.sessionAttribute("group")?.split(' ')?.drop(1)?.firstOrNull()
             candidateMid = group ?: description.audioMid
@@ -278,6 +397,8 @@ internal class CallConnection(
         send(SignalingMessage.Description(false, answer))
         localDescriptionSent()
         startSecurity()
+        videoChanged()
+        loop.post(::renegotiate)
     }
 
     private fun onAnswer(sdp: String) {
@@ -285,9 +406,21 @@ internal class CallConnection(
         val parsed = SessionDescription.parse(sdp) ?: return record("answer not understood")
         val description = RemoteDescription.of(parsed) ?: return record("answer without opus audio")
         awaitingAnswer = false
+        offered?.let { mine ->
+            val agreed = SdpWriter.agreedLines(mine, parsed)
+            lines = agreed
+            // a peer that will not take our video is not asked again until the camera turns off and on
+            if (mine.any { it is Line.Video && it.send } && agreed.none { it is Line.Video && it.send }) {
+                videoRefused = true
+                record("video refused")
+            }
+        }
+        offered = null
         acceptRemote(description)
         if (dtlsClient == null) dtlsClient = description.setup == "passive"
         startSecurity()
+        videoChanged()
+        loop.post(::renegotiate)
     }
 
     private fun acceptRemote(description: RemoteDescription) {
@@ -382,6 +515,7 @@ internal class CallConnection(
                 if (iceConnected) report(KtCall.State.Established)
                 startData(client)
                 startAudio()
+                videoChanged()
             }
 
             override fun onData(data: ByteArray) = loop.post { if (!stopped) sctp?.receive(data) }
@@ -401,7 +535,7 @@ internal class CallConnection(
             }
 
             override fun onMessage(text: String) {
-                (SignalingMessage.decode(text.toByteArray(Charsets.UTF_8)) as? SignalingMessage.MediaState)?.let { listener.onRemoteMuted(it.muted) }
+                (SignalingMessage.decode(text.toByteArray(Charsets.UTF_8)) as? SignalingMessage.MediaState)?.let(::onMediaState)
             }
 
             override fun onClosed() = record("data channel closed")
@@ -415,7 +549,12 @@ internal class CallConnection(
     private fun sendMediaState() {
         val channel = sctp ?: return
         if (!channel.isOpen) return
-        channel.send(String(SignalingMessage.MediaState(muted).encode(), Charsets.UTF_8))
+        val video = when {
+            !videoWanted -> VideoState.Inactive
+            videoPaused -> VideoState.Suspended
+            else -> VideoState.Active
+        }
+        channel.send(String(SignalingMessage.MediaState(muted, video = video).encode(), Charsets.UTF_8))
     }
 
     // media
@@ -433,7 +572,13 @@ internal class CallConnection(
                 } else {
                     val plain = srtpReceive?.unprotectRtp(data) ?: return
                     val packet = RtpPacket.parse(plain) ?: return
-                    if (packet.payloadType !in payloadTypes) return
+                    if (packet.payloadType !in payloadTypes) {
+                        if (videoCodecOf(packet.payloadType) == null) return
+                        videoStatistics.onPacket(packet, now)
+                        videoReceiver.onPacket(packet, now)
+                        startVideoTimer()
+                        return
+                    }
                     lastAudioAt = now
                     statistics.onPacket(packet, now)
                     jitter.put(packet, now)
@@ -451,10 +596,19 @@ internal class CallConnection(
                 }
                 is RtcpPacket.ReceiverReport -> packet.blocks
                 is RtcpPacket.Bye -> emptyList()
+                is RtcpPacket.Nack -> {
+                    if (packet.media == videoSsrc.toInt()) videoSender?.resend(packet.sequences)
+                    emptyList()
+                }
+                is RtcpPacket.KeyFrameRequest -> {
+                    if (packet.media == videoSsrc.toInt()) keyFrameAsked(now)
+                    emptyList()
+                }
             }
             blocks.firstOrNull { (it.ssrc.toLong() and 0xffffffffL) == ssrc }?.let { block ->
                 outboundLoss = block.fractionLost * 100 / 256
             }
+            blocks.firstOrNull { (it.ssrc.toLong() and 0xffffffffL) == videoSsrc }?.let { block -> adaptBitrate(block.fractionLost * 100 / 256) }
         }
     }
 
@@ -505,6 +659,130 @@ internal class CallConnection(
         }
     }
 
+    // video
+
+    private fun videoCodecOf(payloadType: Int): VideoCodec? = (lines.orEmpty() + offered.orEmpty()).firstNotNullOfOrNull { line ->
+        (line as? Line.Video)?.formats?.firstOrNull { it.payloadType == payloadType }?.codec
+    }
+
+    // the encoder for the section our camera goes on, while it is on and the path is secured
+    private fun videoChanged() {
+        val line = lines?.firstOrNull { it is Line.Video && it.send } as Line.Video?
+        val format = line?.formats?.firstOrNull()
+        if (line == null || format == null || !videoWanted || !secured || stopped) return stopVideoEncoder()
+        val sender = videoSender ?: VideoSender(loop, videoSsrc.toInt(), ::sendVideoPacket, random.nextInt(), random.nextInt().toLong() and 0xffffffffL) {
+            keyFrameAsked(loop.now())
+        }.also { videoSender = it }
+        sender.bitrate = bitrate
+        sender.configure(format.codec, format.payloadType, line.orientationId)
+        if (videoEncoder != null && encoderCodec == format.codec) return
+        videoEncoder?.release()
+        encoderCodec = format.codec
+        videoEncoder = runCatching { videoCodecs.encoder(format.codec, bitrate) { frame -> loop.post { onEncodedFrame(frame) } } }.getOrNull()
+        record(if (videoEncoder == null) "video encoder missing: ${format.codec.sdpName}" else "video sending ${format.codec.sdpName}")
+        startVideoTimer()
+    }
+
+    private fun stopVideoEncoder() {
+        videoEncoder?.release()
+        videoEncoder = null
+        encoderCodec = null
+    }
+
+    private fun onEncodedFrame(frame: EncodedFrame) {
+        if (stopped || videoEncoder == null || videoPaused) return
+        videoSender?.sendFrame(frame)
+    }
+
+    private fun sendVideoPacket(packet: ByteArray): Boolean {
+        if (stopped) return false
+        val protected = srtpSend?.protectRtp(packet) ?: return false
+        return ice.send(protected)
+    }
+
+    // the peer's pli or fir, at most one key frame a third of a second
+    private fun keyFrameAsked(now: Long) {
+        if (now - lastKeyFrameAsked < KEY_FRAME_GAP) return
+        lastKeyFrameAsked = now
+        videoEncoder?.requestKeyFrame()
+    }
+
+    // loss over 10 % takes off half of itself, under 2 % adds 8 %, between the two the bitrate stays
+    private fun adaptBitrate(loss: Int) {
+        val next = when {
+            loss > 10 -> (bitrate * (1.0 - loss / 200.0)).toInt()
+            loss < 2 -> (bitrate * 1.08).toInt()
+            else -> bitrate
+        }.coerceIn(VideoSender.MIN_BITRATE, VideoSender.MAX_BITRATE)
+        if (kotlin.math.abs(next - bitrate) < bitrate / 20) return
+        bitrate = next
+        videoSender?.bitrate = next
+        videoEncoder?.setBitrate(next)
+    }
+
+    private fun onVideoFrame(received: ReceivedFrame) {
+        if (stopped) return
+        if (videoDecoder == null || decoderCodec != received.codec) {
+            videoDecoder?.release()
+            decoderCodec = received.codec
+            videoDecoder = runCatching { videoCodecs.decoder(received.codec, decoderListener) }.getOrNull()
+            record(if (videoDecoder == null) "video decoder missing: ${received.codec.sdpName}" else "video receiving ${received.codec.sdpName}")
+        }
+        val decoder = videoDecoder ?: return
+        if (received.frame.rotation != remoteRotation) {
+            remoteRotation = received.frame.rotation
+            reportFormat()
+        }
+        framesDecoded += 1
+        decoder.decode(received.frame)
+    }
+
+    private val decoderListener = object : VideoDecoder.Listener {
+        override fun onSize(width: Int, height: Int) = loop.post {
+            remoteSize = width to height
+            reportFormat()
+        }
+
+        override fun onKeyFrameNeeded() = loop.post { if (!stopped) videoReceiver.needKeyFrame(loop.now()) }
+    }
+
+    private fun reportFormat() {
+        val (width, height) = remoteSize ?: return
+        val format = Triple(width, height, remoteRotation)
+        if (format == reportedFormat || stopped) return
+        reportedFormat = format
+        listener.onRemoteVideoFormat(width, height, remoteRotation)
+    }
+
+    private fun sendFeedback(packet: ByteArray) {
+        if (stopped) return
+        srtpSend?.protectRtcp(packet)?.let { ice.send(it) }
+    }
+
+    // the nacks and key frame requests of the peer's video, every 20 ms once video flows either way
+    private fun startVideoTimer() {
+        if (videoTimer != null || stopped) return
+        fun tick() {
+            videoTimer = loop.schedule(VIDEO_TICK) {
+                if (stopped) return@schedule
+                videoReceiver.tick(loop.now())
+                tick()
+            }
+        }
+        tick()
+    }
+
+    // a sender report of our video while it goes out, else a receiver report from our audio's ssrc, about the peer's video
+    private fun sendVideoRtcp() {
+        val send = srtpSend ?: return
+        val sender = videoSender?.takeIf { it.packetsSent > 0 && videoEncoder != null }
+        val block = videoStatistics.reportBlock(loop.now())
+        if (sender == null && block == null) return
+        val info = sender?.let { SenderInfo(ReceiveStatistics.ntpOf(wallClock()), it.timestampOf(loop.now() * 1000), it.packetsSent, it.octetsSent) }
+        val compound = RtcpPacket.compound((if (sender != null) videoSsrc else ssrc).toInt(), cname, info, block)
+        send.protectRtcp(compound)?.let { ice.send(it) }
+    }
+
     private fun token(length: Int): String {
         val alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
         return buildString { repeat(length) { append(alphabet[random.nextInt(alphabet.length)]) } }
@@ -518,6 +796,8 @@ internal class CallConnection(
         private const val RTCP_INTERVAL = 5_000L
         private const val SILENT_AFTER = 2_000L
         private const val BITRATE = 32_000
+        private const val KEY_FRAME_GAP = 300L
+        private const val VIDEO_TICK = 20L
 
         /** the ice servers of [servers]: ip literals only, turn ones with a user name and password */
         fun iceServers(servers: List<RtcServer>): List<IceServer> = servers.mapNotNull { server ->
