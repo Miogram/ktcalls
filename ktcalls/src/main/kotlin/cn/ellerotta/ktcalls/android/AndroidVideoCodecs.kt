@@ -20,9 +20,10 @@ import java.util.ArrayDeque
  * a call's video on the platform's codecs (`MediaCodec`, asynchronous, each on a thread of its own): the encoder takes
  * the camera's frames through the [input] the app sets, the decoder draws onto the surface the app gives
  * ([setSurface]) and waits for a key frame without one. hardware codecs first; a software one (the platform's own vp8)
- * encodes at a smaller size
+ * encodes at a smaller size. with [repeatFrameUs] the encoder sends its last frame again after that long without a new one
+ * (a shared screen that stands still)
  */
-internal class AndroidVideoCodecs : VideoCodecs {
+internal class AndroidVideoCodecs(private val repeatFrameUs: Long = 0) : VideoCodecs {
     private val lock = Any()
     private var surface: Surface? = null
     private val decoders = ArrayList<Decoder>()
@@ -103,6 +104,7 @@ internal class AndroidVideoCodecs : VideoCodecs {
             format.setInteger(MediaFormat.KEY_FRAME_RATE, FPS)
             format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, KEY_FRAME_SECONDS)
             format.setInteger(MediaFormat.KEY_PRIORITY, 0)
+            if (repeatFrameUs > 0) format.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, repeatFrameUs)
             val capabilities = info.getCapabilitiesForType(mime)
             if (capabilities.encoderCapabilities?.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) == true) {
                 format.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)

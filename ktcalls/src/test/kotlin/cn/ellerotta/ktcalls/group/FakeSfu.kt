@@ -19,6 +19,7 @@ import cn.ellerotta.ktcalls.video.VideoOrientation
 import cn.ellerotta.ktcalls.video.Vp8Payload
 import org.json.JSONObject
 import java.net.InetSocketAddress
+import java.nio.ByteBuffer
 import java.util.Collections
 
 /**
@@ -26,7 +27,8 @@ import java.util.Collections
  * integrity, and never checks them), the dtls client with its own certificate checking the fingerprint of the
  * [joinPayload], srtp both ways, the data channel. [answer] is what `updateGroupCallConnection` would carry, [speak]
  * sends a participant's audio, [show] a participant's video; [received] is the rtp that came from the member,
- * [feedback] its rtcp, [messages] what it said on the data channel. nacks of a video shown are answered on its
+ * [feedback] its rtcp, [messages] what it said on the data channel, [arrivals] the ssrc and sequence of every rtp
+ * datagram as it came, a resent one too (which srtp's replay check then drops). nacks of a video shown are answered on its
  * retransmission ssrc
  */
 class FakeSfu(internet: FakeInternet, private val loop: EventLoop, joinPayload: String) {
@@ -34,6 +36,7 @@ class FakeSfu(internet: FakeInternet, private val loop: EventLoop, joinPayload: 
     val pwd = "1q2w3e4r5t6y7u8i9o0p1a2s"
     val received: MutableList<RtpPacket> = Collections.synchronizedList(ArrayList())
     val feedback: MutableList<RtcpPacket> = Collections.synchronizedList(ArrayList())
+    val arrivals: MutableList<Pair<Int, Int>> = Collections.synchronizedList(ArrayList())
     val messages: MutableList<String> = Collections.synchronizedList(ArrayList())
     @Volatile var secured = false
         private set
@@ -116,6 +119,12 @@ class FakeSfu(internet: FakeInternet, private val loop: EventLoop, joinPayload: 
         loop.post { next() }
     }
 
+    /** an rtcp packet to the member */
+    fun tell(rtcp: ByteArray) = loop.post {
+        val to = member ?: return@post
+        srtpSend?.protectRtcp(rtcp)?.let { socket.send(to, it) }
+    }
+
     /** a text on the data channel to the member */
     fun say(text: String) = loop.post { sctp?.send(text) }
 
@@ -153,6 +162,7 @@ class FakeSfu(internet: FakeInternet, private val loop: EventLoop, joinPayload: 
                 }
             }
             else -> {
+                if (data.size >= 12) arrivals += ByteBuffer.wrap(data).getInt(8) to (ByteBuffer.wrap(data).getShort(2).toInt() and 0xffff)
                 val plain = srtpReceive?.unprotectRtp(data) ?: return
                 RtpPacket.parse(plain)?.let { received += it }
             }

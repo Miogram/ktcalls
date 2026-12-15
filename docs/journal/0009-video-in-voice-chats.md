@@ -32,12 +32,28 @@ of their group, retransmissions on its pair (rfc 4588, the original sequence fir
   endpoint's surface, nothing decoded while it has none) and `Listener.onVideoFormat(endpoint, width, height, rotation)`
   on an endpoint's first picture and every change
 
+### sending (second step)
+
+- `GroupConnection.setVideoSending`: our camera or screen goes out on our video ssrc in vp8 as tgcalls sends it (h.264
+  where the device has no vp8 encoder), the sfu's payload type and orientation extension, through the 1:1 call's
+  `VideoSender`; the sfu's nacks resent from its history, picture loss and full intra requests a key frame (one a third
+  of a second at most), the bitrate following the loss its reports give as in a 1:1 call (500 kbps at first, 150 kbps
+  to 1.2 mbps), a sender report of our video every second. one layer, no simulcast: the sfu forwards it to every height
+- a member without an `AudioDevice` sends video only and never opens the microphone: a shared screen's own connection
+  (`phone.joinGroupCallPresentation`), as tgcalls runs a screencast as a second instance
+- `GroupCall(context, listener, presentation)`, `setVideoInput(VideoInput?)` (the 1:1 call's camera input, or a virtual
+  display drawing into it), `videoSources`; a presentation's encoder repeats a still screen's last frame every 100 ms
+  (`AndroidVideoCodecs(repeatFrameUs)`, `KEY_REPEAT_PREVIOUS_FRAME_AFTER`), so a key frame asked for comes
+
 ## left
 
 - no receiver reports, transport-wide congestion control or remb about the video received: the sfu forwards at the
   heights asked for without our bandwidth estimate
 - vp9 is never decoded (the platform's vp9 decoder is not wired): a participant sending vp9 shows no picture
-- the sfu's messages on the data channel (`SenderVideoConstraints`, dominant speaker) are not read
+- the sfu's messages on the data channel (`SenderVideoConstraints`, dominant speaker) are not read: our video goes out
+  at the camera's size whatever the receivers show it at
+- no simulcast: the one layer we send reaches thumbnails at its full size
+- a shared screen carries no sound
 
 ## verification
 
@@ -49,4 +65,8 @@ they drive is new): `GroupJoinPayloadTest`'s ssrc groups, the answer's video and
 `GroupConnectionTest.aParticipantsVideoIsAskedForOverTheDataChannelAndDecodedWithItsLossResent` (`FakeSfu` with a data
 channel: the constraints as the sfu reads them, 30 vp8 frames of a participant decoded in order with one packet held
 back until nacked and then sent on the retransmission ssrc, its picture's size and rotation told once, on stage at full
-quality, its decoder freed when left out)
+quality, its decoder freed when left out). the second step: `GroupConnectionTest` 7 with
+`ourCameraGoesOutOnItsSsrcInVp8WithKeyFramesAndResendsAsked` (the payload's `FID` group naming our video ssrc, vp8 on
+payload type 100 starting at a key frame, the turn on each frame's last packet, a pli asking a key frame, a nack resending
+the packet, nothing after the camera is off and the encoder freed) and `aSharedScreenSendsVideoAloneWithoutTheMicrophone`;
+the whole `:ktcalls:ktcalls:testDebugUnitTest` 131 tests, 0 failures, and `:ktcalls:ktcalls:lintRelease`

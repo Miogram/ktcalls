@@ -5,6 +5,9 @@ import cn.ellerotta.ktcalls.net.FakeInternet
 import cn.ellerotta.ktcalls.net.FakeInternet.Companion.ip
 import cn.ellerotta.ktcalls.rtp.AudioLevel
 import cn.ellerotta.ktcalls.rtp.RtcpPacket
+import cn.ellerotta.ktcalls.video.VideoOrientation
+import cn.ellerotta.ktcalls.video.Vp8Payload
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -71,7 +74,7 @@ class GroupConnectionTest {
         val connected get() = events.states.lastOrNull() == GroupCall.State.Connected
     }
 
-    private fun join(wrongFingerprint: Boolean = false, block: (Member) -> Unit) {
+    private fun join(wrongFingerprint: Boolean = false, presentation: Boolean = false, block: (Member) -> Unit) {
         val internet = FakeInternet(loop("network"), latencyMs = 15)
         val host = internet.Host(listOf(ip("198.51.100.1")))
         val events = Events()
@@ -79,7 +82,7 @@ class GroupConnectionTest {
         val codecs = MarkerCodecs()
         val video = FakeGroupVideo()
         val loop = loop("group")
-        val connection = GroupConnection(events, loop, host, audio, codecs, video)
+        val connection = GroupConnection(events, loop, host, audio.takeUnless { presentation }, codecs, video)
         val sfu = FakeSfu(internet, loop("sfu"), connection.joinPayload)
         val params = if (wrongFingerprint) sfu.answer("AA:" + "00:".repeat(30) + "BB") else sfu.answer()
         val answer = GroupJoinPayload.parse(params) as GroupAnswer.Rtc
@@ -217,6 +220,52 @@ class GroupConnectionTest {
         assertTrue("no more", waitFor(5) { member.sfu.messages.last().contains("\"constraints\": {}") })
         assertEquals(1, member.video.decoders.get())
         assertEquals(1, member.video.decodersReleased.get())
+    }
+
+    @Test
+    fun ourCameraGoesOutOnItsSsrcInVp8WithKeyFramesAndResendsAsked() = join { member ->
+        assertTrue("connected", waitFor(10) { member.connected })
+        val joined = JSONObject(member.connection.joinPayload).getJSONArray("ssrc-groups").getJSONObject(0)
+        assertEquals("FID", joined.getString("semantics"))
+        assertEquals(member.connection.videoSsrc.toInt(), joined.getJSONArray("sources").getInt(0))
+        member.on { member.connection.setVideoSending(true) }
+        val video = member.connection.videoSsrc.toInt()
+        fun ours() = synchronized(member.sfu.received) { member.sfu.received.filter { it.ssrc == video } }
+        assertTrue("sending", waitFor(5) { ours().count { it.marker } >= 10 })
+        assertTrue(ours().all { it.payloadType == 100 })
+        // each frame's last packet carries its turn in the sfu's orientation extension
+        assertTrue(ours().filter { it.marker }.all { it.extension(13)?.data?.let(VideoOrientation::decode) == 270 })
+        assertTrue("a vp8 key frame first", Vp8Payload().startsKeyFrame(ours().first().payload))
+
+        val asked = member.video.keyFramesAsked.get()
+        member.sfu.tell(RtcpPacket.pli(1, video))
+        assertTrue("key frame asked", waitFor(3) { member.video.keyFramesAsked.get() == asked + 1 })
+
+        // one of the last frames, still in the sender's second of history
+        val resent = ours().let { it[it.size - 10] }.sequence
+        fun arrived() = synchronized(member.sfu.arrivals) { member.sfu.arrivals.count { it == video to resent } }
+        assertEquals(1, arrived())
+        member.sfu.tell(RtcpPacket.nack(1, video, listOf(resent)))
+        assertTrue("resent", waitFor(3) { arrived() == 2 })
+
+        member.on { member.connection.setVideoSending(false) }
+        assertTrue("encoder freed", waitFor(3) { member.video.encodersReleased.get() == 1 })
+        Thread.sleep(200)
+        val stopped = ours().size
+        Thread.sleep(300)
+        assertEquals("nothing after", stopped, ours().size)
+        assertEquals(1, member.video.encoders.get())
+    }
+
+    @Test
+    fun aSharedScreenSendsVideoAloneWithoutTheMicrophone() = join(presentation = true) { member ->
+        assertTrue("connected", waitFor(10) { member.connected })
+        member.on { member.connection.setVideoSending(true) }
+        val video = member.connection.videoSsrc.toInt()
+        assertTrue("sending", waitFor(5) { synchronized(member.sfu.received) { member.sfu.received.count { it.ssrc == video } } > 10 })
+        assertTrue("no audio", synchronized(member.sfu.received) { member.sfu.received.none { it.payloadType == GroupConnection.OPUS_PAYLOAD_TYPE } })
+        assertTrue("the microphone never started", member.audio.played.isEmpty())
+        assertEquals(0, member.codecs.encoders.get())
     }
 
     @Test

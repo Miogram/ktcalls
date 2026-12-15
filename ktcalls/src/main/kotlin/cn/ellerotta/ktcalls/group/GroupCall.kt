@@ -6,6 +6,7 @@ import android.view.Surface
 import cn.ellerotta.ktcalls.android.AndroidAudioDevice
 import cn.ellerotta.ktcalls.android.AndroidVideoCodecs
 import cn.ellerotta.ktcalls.android.MediaCodecOpus
+import cn.ellerotta.ktcalls.android.VideoInput
 import cn.ellerotta.ktcalls.net.DatagramNetwork
 import cn.ellerotta.ktcalls.net.ExecutorLoop
 import cn.ellerotta.ktcalls.video.EncodedFrame
@@ -21,9 +22,12 @@ import java.util.concurrent.TimeUnit
  * `phone.joinGroupCall`, the params of `updateGroupCallConnection` into [connect]; ice, dtls-srtp, opus in rtp and the
  * mix of every participant are [GroupConnection]'s, the microphone and speaker the platform's as in a 1:1 call. the
  * microphone starts muted. the participants' videos the app asks for ([setVideoChannels]) are decoded by the platform's
- * codecs onto each endpoint's surface ([setVideoSurface]). every callback of [listener] comes from the call's own thread
+ * codecs onto each endpoint's surface ([setVideoSurface]); our camera or screen draws into a [VideoInput]
+ * ([setVideoInput]) that the platform's encoder takes from. a [presentation] is a shared screen's own connection
+ * (`phone.joinGroupCallPresentation`): video only, the microphone never opened, a still screen's last frame repeated.
+ * every callback of [listener] comes from the call's own thread
  */
-class GroupCall(context: Context, listener: Listener) {
+class GroupCall(context: Context, listener: Listener, presentation: Boolean = false) {
     enum class State { Connecting, Connected, Reconnecting, Failed }
 
     /** the steps of the connection, each told once as it happens, for the app's timing of a join */
@@ -62,14 +66,17 @@ class GroupCall(context: Context, listener: Listener) {
 
     private val worker = Executors.newSingleThreadScheduledExecutor { Thread(it, "ktcalls-group") }
     private val loop = ExecutorLoop(worker, SystemClock::elapsedRealtime)
-    private val video = AndroidGroupVideo()
-    private val connection = GroupConnection(listener, loop, DatagramNetwork(), AndroidAudioDevice(), MediaCodecOpus(), video)
+    private val video = AndroidGroupVideo(presentation)
+    private val connection = GroupConnection(listener, loop, DatagramNetwork(), if (presentation) null else AndroidAudioDevice(), MediaCodecOpus(), video)
 
     /** our audio ssrc, unsigned */
     val ssrc: Long = connection.ssrc
 
-    /** the params of `phone.joinGroupCall`, byte for byte as tgcalls writes them */
+    /** the params of `phone.joinGroupCall` (or `phone.joinGroupCallPresentation`), byte for byte as tgcalls writes them */
     val joinPayload: String = connection.joinPayload
+
+    /** our video's ssrc groups as the join payload names them, which telegram then lists for our participant */
+    val videoSources: List<SsrcGroup> = connection.videoSources
 
     /** the params of `updateGroupCallConnection`: starts ice and dtls; false when they are not understood or are a stream */
     fun connect(params: String): Boolean {
@@ -95,24 +102,35 @@ class GroupCall(context: Context, listener: Listener) {
     /** where [endpoint]'s video is drawn, null while nothing shows it (it is then not decoded) */
     fun setVideoSurface(endpoint: String, surface: Surface?) = video.setSurface(endpoint, surface)
 
+    /**
+     * our camera or screen: its frames come through [input], which stays the same while it is on (a switch of cameras
+     * draws into the same one), null when it is off
+     */
+    fun setVideoInput(input: VideoInput?) {
+        video.outgoing.input = input
+        loop.post { connection.setVideoSending(input != null) }
+    }
+
     fun stop() {
         runCatching { worker.submit(Runnable { connection.stop() }).get(STOP_TIMEOUT, TimeUnit.MILLISECONDS) }
         worker.shutdownNow()
         video.release()
     }
 
-    // the platform's codecs: one set per endpoint, each with that endpoint's surface
-    private class AndroidGroupVideo : GroupVideoCodecs {
+    // the platform's codecs: the encoder of what we send, and a set per endpoint, each with that endpoint's surface
+    private class AndroidGroupVideo(screen: Boolean) : GroupVideoCodecs {
+        val outgoing = AndroidVideoCodecs(repeatFrameUs = if (screen) SCREEN_REPEAT_US else 0)
         private val incoming = ConcurrentHashMap<String, AndroidVideoCodecs>()
 
         fun setSurface(endpoint: String, surface: Surface?) = incoming.getOrPut(endpoint) { AndroidVideoCodecs() }.setSurface(surface)
 
-        override fun encoder(codec: VideoCodec, bitrate: Int, onFrame: (EncodedFrame) -> Unit): VideoEncoder? = null
+        override fun encoder(codec: VideoCodec, bitrate: Int, onFrame: (EncodedFrame) -> Unit): VideoEncoder? = outgoing.encoder(codec, bitrate, onFrame)
 
         override fun decoder(endpoint: String, codec: VideoCodec, listener: VideoDecoder.Listener): VideoDecoder? =
             incoming.getOrPut(endpoint) { AndroidVideoCodecs() }.decoder(codec, listener)
 
         fun release() {
+            outgoing.release()
             incoming.values.forEach { it.release() }
             incoming.clear()
         }
@@ -120,5 +138,8 @@ class GroupCall(context: Context, listener: Listener) {
 
     private companion object {
         const val STOP_TIMEOUT = 5_000L
+
+        // a still screen's last frame again every 100 ms, so a picture lost or a key frame asked for comes
+        const val SCREEN_REPEAT_US = 100_000L
     }
 }

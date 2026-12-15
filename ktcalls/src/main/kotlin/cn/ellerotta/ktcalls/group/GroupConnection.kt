@@ -14,14 +14,18 @@ import cn.ellerotta.ktcalls.net.EventLoop
 import cn.ellerotta.ktcalls.net.UdpNetwork
 import cn.ellerotta.ktcalls.rtp.AudioLevel
 import cn.ellerotta.ktcalls.rtp.RtcpPacket
+import cn.ellerotta.ktcalls.rtp.ReceiveStatistics
 import cn.ellerotta.ktcalls.rtp.RtpPacket
+import cn.ellerotta.ktcalls.rtp.SenderInfo
 import cn.ellerotta.ktcalls.sctp.SctpDataChannel
 import cn.ellerotta.ktcalls.srtp.SrtpContext
 import cn.ellerotta.ktcalls.srtp.SrtpProfile
 import cn.ellerotta.ktcalls.video.ReceivedFrame
 import cn.ellerotta.ktcalls.video.VideoCodec
 import cn.ellerotta.ktcalls.video.VideoDecoder
+import cn.ellerotta.ktcalls.video.VideoEncoder
 import cn.ellerotta.ktcalls.video.VideoReceiver
+import cn.ellerotta.ktcalls.video.VideoSender
 import java.security.SecureRandom
 import java.util.EnumSet
 
@@ -38,16 +42,21 @@ import java.util.EnumSet
  * (sctp in dtls, opened by us on stream 0 as tgcalls does) as colibri's `ReceiverVideoConstraints`, each up to its
  * quality's height; their packets come under any ssrc of their groups (retransmissions unwrapped to the stream they
  * stand for), are put together by a [VideoReceiver] each with nacks and picture loss indications to the sfu, and are
- * decoded per endpoint ([GroupVideoCodecs]), whose picture size is told once known
+ * decoded per endpoint ([GroupVideoCodecs]), whose picture size is told once known. our camera or screen
+ * ([setVideoSending]) goes out on [videoSsrc] in vp8 (h.264 where the device has no vp8 encoder) through a [VideoSender]:
+ * the sfu's nacks resent, its picture loss and full intra requests a key frame (one a third of a second at most), the
+ * bitrate following the loss it reports, a sender report every second. a member without [audio] (a shared screen, its
+ * own connection as tgcalls makes it) sends video only and never opens the microphone
  */
 internal class GroupConnection(
     private val listener: GroupCall.Listener,
     private val loop: EventLoop,
     network: UdpNetwork,
-    private val audio: AudioDevice,
+    private val audio: AudioDevice?,
     private val codecs: OpusCodecs,
     private val video: GroupVideoCodecs = GroupVideoCodecs.None,
-    random: SecureRandom = SecureRandom(),
+    private val random: SecureRandom = SecureRandom(),
+    private val wallClock: () -> Long = System::currentTimeMillis,
 ) {
     /** our audio ssrc, unsigned and never 0 */
     val ssrc: Long = generateSequence { random.nextInt().toLong() and MASK }.first { it != 0L }
@@ -93,6 +102,12 @@ internal class GroupConnection(
     private val incoming = HashMap<String, Incoming>()
     private val bySsrc = HashMap<Long, Incoming>()
     private var videoTimer: Cancellable? = null
+    private val cname = generateSequence { random.nextInt(36).toString(36) }.take(CNAME_LENGTH).joinToString("")
+    private var sending = false
+    private var videoSender: VideoSender? = null
+    private var videoEncoder: VideoEncoder? = null
+    private var bitrate = VideoSender.START_BITRATE
+    private var lastKeyFrameAsked = Long.MIN_VALUE / 2
 
     /** the sfu's answer; a later one (a rejoin) starts dtls over against the new endpoint */
     fun connect(answer: GroupAnswer.Rtc) {
@@ -138,13 +153,21 @@ internal class GroupConnection(
         if (incoming.isNotEmpty()) startVideoTimer()
     }
 
+    /** our camera or screen on or off: its frames go out while the path is secured */
+    fun setVideoSending(on: Boolean) {
+        if (sending == on) return
+        sending = on
+        videoChanged()
+    }
+
     fun stop() {
         if (stopped) return
         stopped = true
         watchdog?.cancel()
         levelsTimer?.cancel()
         videoTimer?.cancel()
-        if (audioStarted) audio.stop()
+        stopVideoEncoder()
+        if (audioStarted) audio?.stop()
         encoder?.release()
         mixer.release()
         incoming.values.forEach { it.release() }
@@ -179,6 +202,7 @@ internal class GroupConnection(
             val now = loop.now()
             if (!(iceConnected && secured) && !failed && now - lastDisconnectedAt > CONNECT_TIMEOUT) fail()
             mixer.sweep(now)
+            sendVideoReport()
             watch()
         }
     }
@@ -246,6 +270,7 @@ internal class GroupConnection(
                 if (iceConnected) report(GroupCall.State.Connected)
                 startAudio()
                 startDataChannel(client)
+                videoChanged()
             }
 
             override fun onData(data: ByteArray) = loop.post { if (!stopped && dtls === transport) sctp?.receive(data) }
@@ -276,7 +301,8 @@ internal class GroupConnection(
         if (stopped || data.isEmpty()) return
         when {
             DtlsTransport.isDtls(data) -> dtls?.receive(data)
-            (data[0].toInt() and 0xff) in 128..191 && !RtpPacket.isRtcp(data) -> {
+            (data[0].toInt() and 0xff) in 128..191 && RtpPacket.isRtcp(data) -> srtpReceive?.unprotectRtcp(data)?.let(::onRtcp)
+            (data[0].toInt() and 0xff) in 128..191 -> {
                 val plain = srtpReceive?.unprotectRtp(data) ?: return
                 val packet = RtpPacket.parse(plain) ?: return
                 val from = packet.ssrc.toLong() and MASK
@@ -290,6 +316,7 @@ internal class GroupConnection(
     }
 
     private fun startAudio() {
+        val audio = audio ?: return
         if (audioStarted) return
         audioStarted = true
         val opusEncoder = runCatching { codecs.encoder(BITRATE) }.getOrNull()
@@ -440,6 +467,85 @@ internal class GroupConnection(
         srtpSend?.protectRtcp(packet)?.let { ice.send(it) }
     }
 
+    // our video
+
+    // the encoder while we send and the path is secured: vp8 as tgcalls sends it, h.264 where the device has no vp8 encoder
+    private fun videoChanged() {
+        val params = answer?.video
+        if (!sending || !secured || stopped || params == null) return stopVideoEncoder()
+        if (videoEncoder != null) return
+        for (codec in SENT_CODECS) {
+            val payloadType = params.payloadTypeOf(codec) ?: continue
+            val encoder = runCatching { video.encoder(codec, bitrate) { frame -> loop.post { if (!stopped && videoEncoder != null) videoSender?.sendFrame(frame) } } }.getOrNull() ?: continue
+            val sender = videoSender ?: VideoSender(loop, videoSsrc.toInt(), ::sendVideoPacket, random.nextInt(), random.nextInt().toLong() and MASK) {
+                keyFrameAsked(loop.now())
+            }.also { videoSender = it }
+            sender.bitrate = bitrate
+            sender.configure(codec, payloadType, params.orientationId)
+            videoEncoder = encoder
+            return
+        }
+    }
+
+    private fun stopVideoEncoder() {
+        videoEncoder?.release()
+        videoEncoder = null
+    }
+
+    private fun sendVideoPacket(packet: ByteArray): Boolean {
+        if (stopped) return false
+        val protected = srtpSend?.protectRtp(packet) ?: return false
+        return ice.send(protected)
+    }
+
+    // the sfu's feedback about our video: nacks resent, key frames asked, the loss it reports
+    private fun onRtcp(bytes: ByteArray) {
+        val media = videoSsrc.toInt()
+        for (packet in RtcpPacket.parse(bytes)) {
+            val blocks = when (packet) {
+                is RtcpPacket.ReceiverReport -> packet.blocks
+                is RtcpPacket.SenderReport -> packet.blocks
+                is RtcpPacket.Nack -> {
+                    if (packet.media == media) videoSender?.resend(packet.sequences)
+                    continue
+                }
+                is RtcpPacket.KeyFrameRequest -> {
+                    if (packet.media == media) keyFrameAsked(loop.now())
+                    continue
+                }
+                is RtcpPacket.Bye -> continue
+            }
+            blocks.firstOrNull { it.ssrc == media }?.let { adaptBitrate(it.fractionLost * 100 / 256) }
+        }
+    }
+
+    // at most one key frame a third of a second
+    private fun keyFrameAsked(now: Long) {
+        if (now - lastKeyFrameAsked < KEY_FRAME_GAP) return
+        lastKeyFrameAsked = now
+        videoEncoder?.requestKeyFrame()
+    }
+
+    // as a 1:1 call's: loss over 10 % takes off half of itself, under 2 % adds 8 %
+    private fun adaptBitrate(loss: Int) {
+        val next = when {
+            loss > 10 -> (bitrate * (1.0 - loss / 200.0)).toInt()
+            loss < 2 -> (bitrate * 1.08).toInt()
+            else -> bitrate
+        }.coerceIn(VideoSender.MIN_BITRATE, VideoSender.MAX_BITRATE)
+        if (kotlin.math.abs(next - bitrate) < bitrate / 20) return
+        bitrate = next
+        videoSender?.bitrate = next
+        videoEncoder?.setBitrate(next)
+    }
+
+    // a sender report of our video while it goes out
+    private fun sendVideoReport() {
+        val sender = videoSender?.takeIf { it.packetsSent > 0 && videoEncoder != null } ?: return
+        val info = SenderInfo(ReceiveStatistics.ntpOf(wallClock()), sender.timestampOf(loop.now() * 1000), sender.packetsSent, sender.octetsSent)
+        feedback(RtcpPacket.compound(videoSsrc.toInt(), cname, info, null))
+    }
+
     // the nacks and key frame requests of the participants' video, every 20 ms once there is any
     private fun startVideoTimer() {
         if (videoTimer != null || stopped) return
@@ -460,6 +566,9 @@ internal class GroupConnection(
         private const val DATA_LABEL = "data"
         private const val DATA_STREAM = 0
         private const val VIDEO_TICK = 20L
+        private const val KEY_FRAME_GAP = 300L
+        private const val CNAME_LENGTH = 16
+        private val SENT_CODECS = listOf(VideoCodec.VP8, VideoCodec.H264)
         private const val WATCH_INTERVAL = 1_000L
         private const val LEVELS_INTERVAL = 100L
         private const val CONNECT_TIMEOUT = 20_000L
