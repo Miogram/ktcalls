@@ -13,8 +13,8 @@ import java.util.TreeMap
  * association is up at the first cookie ack or cookie echo. a peer's init is answered also without [start]. no
  * extension is offered (no partial reliability, no stream reset, no i-data). data chunks are taken in tsn order (fragments joined) and acked at once with gap blocks; ours are small
  * whole messages, sent again on a retransmission timer until acked. a channel the peer opens (dcep open on its stream)
- * is acked and becomes ours; [open] opens one ourselves on a stream of our parity (even as the dtls client). text
- * messages only. [send] carries an sctp packet into dtls
+ * is acked and becomes ours; [open] opens one ourselves on the stream it names or one of our parity (even as the dtls
+ * client). text messages only. [send] carries an sctp packet into dtls
  */
 class SctpDataChannel(
     private val loop: EventLoop,
@@ -49,6 +49,7 @@ class SctpDataChannel(
     private var streamSequence = 0
     private var label = ""
     private var openWanted: String? = null
+    private var openStream: Int? = null
     private var setupTimer: Cancellable? = null
     private var setupRto = INITIAL_RTO
     private var peerCookieEchoed = false
@@ -74,10 +75,11 @@ class SctpDataChannel(
         }
     }
 
-    /** opens the channel [label] once the association is up; the peer gets a dcep open */
-    fun open(label: String) {
+    /** opens the channel [label] once the association is up, on [streamId] or one of our parity; the peer gets a dcep open */
+    fun open(label: String, streamId: Int? = null) {
         if (stream >= 0) return
         openWanted = label
+        openStream = streamId
         if (established) openNow()
     }
 
@@ -238,7 +240,7 @@ class SctpDataChannel(
         val wanted = openWanted ?: return
         openWanted = null
         if (stream >= 0) return
-        stream = if (dtlsClient) 0 else 1
+        stream = openStream ?: if (dtlsClient) 0 else 1
         label = wanted
         val labelBytes = wanted.toByteArray(Charsets.UTF_8)
         val open = ByteBuffer.allocate(12 + labelBytes.size)

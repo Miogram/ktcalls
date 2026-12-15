@@ -4,6 +4,7 @@ import cn.ellerotta.ktcalls.net.ExecutorLoop
 import cn.ellerotta.ktcalls.net.FakeInternet
 import cn.ellerotta.ktcalls.net.FakeInternet.Companion.ip
 import cn.ellerotta.ktcalls.rtp.AudioLevel
+import cn.ellerotta.ktcalls.rtp.RtcpPacket
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -33,6 +34,7 @@ class GroupConnectionTest {
         val levels: MutableList<List<GroupCall.Level>> = Collections.synchronizedList(ArrayList())
         val unknown: MutableList<Long> = Collections.synchronizedList(ArrayList())
         val steps: MutableList<GroupCall.Step> = Collections.synchronizedList(ArrayList())
+        val formats: MutableList<String> = Collections.synchronizedList(ArrayList())
 
         override fun onStateChanged(state: GroupCall.State) {
             states += state
@@ -49,6 +51,10 @@ class GroupConnectionTest {
         override fun onStep(step: GroupCall.Step) {
             steps += step
         }
+
+        override fun onVideoFormat(endpoint: String, width: Int, height: Int, rotation: Int) {
+            formats += "$endpoint $width×$height $rotation°"
+        }
     }
 
     private class Member(
@@ -57,6 +63,7 @@ class GroupConnectionTest {
         val events: Events,
         val audio: FakeAudio,
         val codecs: MarkerCodecs,
+        val video: FakeGroupVideo,
         val host: FakeInternet.Host,
         val sfu: FakeSfu,
     ) {
@@ -70,14 +77,15 @@ class GroupConnectionTest {
         val events = Events()
         val audio = FakeAudio()
         val codecs = MarkerCodecs()
+        val video = FakeGroupVideo()
         val loop = loop("group")
-        val connection = GroupConnection(events, loop, host, audio, codecs)
+        val connection = GroupConnection(events, loop, host, audio, codecs, video)
         val sfu = FakeSfu(internet, loop("sfu"), connection.joinPayload)
         val params = if (wrongFingerprint) sfu.answer("AA:" + "00:".repeat(30) + "BB") else sfu.answer()
         val answer = GroupJoinPayload.parse(params) as GroupAnswer.Rtc
         loop.post { connection.connect(answer) }
         try {
-            block(Member(connection, loop, events, audio, codecs, host, sfu))
+            block(Member(connection, loop, events, audio, codecs, video, host, sfu))
         } finally {
             loop.post { connection.stop() }
             sfu.stop()
@@ -179,6 +187,39 @@ class GroupConnectionTest {
     }
 
     @Test
+    fun aParticipantsVideoIsAskedForOverTheDataChannelAndDecodedWithItsLossResent() = join { member ->
+        assertTrue("connected", waitFor(10) { member.connected })
+        val channel = GroupVideoChannel(
+            "e1",
+            listOf(SsrcGroup(SsrcGroup.SIMULCAST, listOf(CAMERA, CAMERA_MID, CAMERA_HIGH)), SsrcGroup(SsrcGroup.RETRANSMISSION, listOf(CAMERA, CAMERA_RTX))),
+            VideoQuality.Medium,
+        )
+        member.on { member.connection.setVideoChannels(listOf(channel)) }
+        assertTrue("asked for", waitFor(5) { member.sfu.messages.isNotEmpty() })
+        assertEquals(
+            "{\"colibriClass\": \"ReceiverVideoConstraints\", \"constraints\": {\"e1\": {\"maxHeight\": 360}}, \"defaultConstraints\": {\"maxHeight\": 0}, \"onStageEndpoints\": []}",
+            member.sfu.messages.last(),
+        )
+
+        // the last packet of the third frame comes only on the retransmission ssrc, once nacked
+        member.sfu.show(CAMERA, CAMERA_RTX, frames = 30, rotation = 90, withheld = 8)
+        assertTrue("every frame", waitFor(5) { member.video.decoded("e1").size == 30 })
+        assertEquals((1..30).toList(), member.video.decoded("e1"))
+        assertTrue("nacked", member.sfu.feedback.any { it is RtcpPacket.Nack && it.media == CAMERA.toInt() && 8 in it.sequences })
+        assertEquals(listOf("e1 320×180 90°"), member.events.formats.toList())
+        assertEquals("its audio is not mixed", 0, member.events.unknown.size)
+
+        member.on { member.connection.setVideoChannels(listOf(channel.copy(quality = VideoQuality.Full))) }
+        assertTrue("on stage", waitFor(5) { member.sfu.messages.last().endsWith("\"onStageEndpoints\": [\"e1\"]}") })
+        assertTrue(member.sfu.messages.last().contains("{\"e1\": {\"maxHeight\": 720}}"))
+
+        member.on { member.connection.setVideoChannels(emptyList()) }
+        assertTrue("no more", waitFor(5) { member.sfu.messages.last().contains("\"constraints\": {}") })
+        assertEquals(1, member.video.decoders.get())
+        assertEquals(1, member.video.decodersReleased.get())
+    }
+
+    @Test
     fun aWrongFingerprintFails() = join(wrongFingerprint = true) { member ->
         assertTrue("failed", waitFor(10) { member.events.states.lastOrNull() == GroupCall.State.Failed })
         assertTrue(GroupCall.State.Connected !in member.events.states)
@@ -188,5 +229,9 @@ class GroupConnectionTest {
         const val LOUD = 3_000_000_001L
         const val QUIET = 2_222L
         const val STRANGER = 3_333L
+        const val CAMERA = 4_000_000_001L
+        const val CAMERA_MID = 4_000_000_002L
+        const val CAMERA_HIGH = 4_000_000_003L
+        const val CAMERA_RTX = 4_000_000_004L
     }
 }

@@ -2,10 +2,17 @@ package cn.ellerotta.ktcalls.group
 
 import android.content.Context
 import android.os.SystemClock
+import android.view.Surface
 import cn.ellerotta.ktcalls.android.AndroidAudioDevice
+import cn.ellerotta.ktcalls.android.AndroidVideoCodecs
 import cn.ellerotta.ktcalls.android.MediaCodecOpus
 import cn.ellerotta.ktcalls.net.DatagramNetwork
 import cn.ellerotta.ktcalls.net.ExecutorLoop
+import cn.ellerotta.ktcalls.video.EncodedFrame
+import cn.ellerotta.ktcalls.video.VideoCodec
+import cn.ellerotta.ktcalls.video.VideoDecoder
+import cn.ellerotta.ktcalls.video.VideoEncoder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -13,7 +20,8 @@ import java.util.concurrent.TimeUnit
  * the media of one group voice chat on ktcalls' own media path, no native code: [joinPayload] goes into
  * `phone.joinGroupCall`, the params of `updateGroupCallConnection` into [connect]; ice, dtls-srtp, opus in rtp and the
  * mix of every participant are [GroupConnection]'s, the microphone and speaker the platform's as in a 1:1 call. the
- * microphone starts muted. every callback of [listener] comes from the call's own thread
+ * microphone starts muted. the participants' videos the app asks for ([setVideoChannels]) are decoded by the platform's
+ * codecs onto each endpoint's surface ([setVideoSurface]). every callback of [listener] comes from the call's own thread
  */
 class GroupCall(context: Context, listener: Listener) {
     enum class State { Connecting, Connected, Reconnecting, Failed }
@@ -47,11 +55,15 @@ class GroupCall(context: Context, listener: Listener) {
 
         /** a [Step] of the connection, once each */
         fun onStep(step: Step) = Unit
+
+        /** [endpoint]'s picture as decoded, and the clockwise [rotation] in degrees that shows it upright; on its first picture and every change */
+        fun onVideoFormat(endpoint: String, width: Int, height: Int, rotation: Int) = Unit
     }
 
     private val worker = Executors.newSingleThreadScheduledExecutor { Thread(it, "ktcalls-group") }
     private val loop = ExecutorLoop(worker, SystemClock::elapsedRealtime)
-    private val connection = GroupConnection(listener, loop, DatagramNetwork(), AndroidAudioDevice(), MediaCodecOpus())
+    private val video = AndroidGroupVideo()
+    private val connection = GroupConnection(listener, loop, DatagramNetwork(), AndroidAudioDevice(), MediaCodecOpus(), video)
 
     /** our audio ssrc, unsigned */
     val ssrc: Long = connection.ssrc
@@ -74,9 +86,36 @@ class GroupCall(context: Context, listener: Listener) {
         loop.post { connection.setSources(copy) }
     }
 
+    /** the participants' videos to receive and how large each shows; those left out stop */
+    fun setVideoChannels(channels: List<GroupVideoChannel>) {
+        val copy = channels.toList()
+        loop.post { connection.setVideoChannels(copy) }
+    }
+
+    /** where [endpoint]'s video is drawn, null while nothing shows it (it is then not decoded) */
+    fun setVideoSurface(endpoint: String, surface: Surface?) = video.setSurface(endpoint, surface)
+
     fun stop() {
         runCatching { worker.submit(Runnable { connection.stop() }).get(STOP_TIMEOUT, TimeUnit.MILLISECONDS) }
         worker.shutdownNow()
+        video.release()
+    }
+
+    // the platform's codecs: one set per endpoint, each with that endpoint's surface
+    private class AndroidGroupVideo : GroupVideoCodecs {
+        private val incoming = ConcurrentHashMap<String, AndroidVideoCodecs>()
+
+        fun setSurface(endpoint: String, surface: Surface?) = incoming.getOrPut(endpoint) { AndroidVideoCodecs() }.setSurface(surface)
+
+        override fun encoder(codec: VideoCodec, bitrate: Int, onFrame: (EncodedFrame) -> Unit): VideoEncoder? = null
+
+        override fun decoder(endpoint: String, codec: VideoCodec, listener: VideoDecoder.Listener): VideoDecoder? =
+            incoming.getOrPut(endpoint) { AndroidVideoCodecs() }.decoder(codec, listener)
+
+        fun release() {
+            incoming.values.forEach { it.release() }
+            incoming.clear()
+        }
     }
 
     private companion object {

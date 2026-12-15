@@ -1,6 +1,7 @@
 package cn.ellerotta.ktcalls.group
 
 import cn.ellerotta.ktcalls.ice.IceCandidate
+import cn.ellerotta.ktcalls.video.VideoOrientation
 import org.json.JSONObject
 import java.net.InetSocketAddress
 
@@ -9,7 +10,13 @@ internal data class GroupFingerprint(val hash: String, val fingerprint: String, 
 
 /** what `updateGroupCallConnection` says: the sfu's ice and dtls parameters, or a stream without webrtc */
 internal sealed interface GroupAnswer {
-    data class Rtc(val ufrag: String, val pwd: String, val fingerprints: List<GroupFingerprint>, val candidates: List<IceCandidate>) : GroupAnswer {
+    data class Rtc(
+        val ufrag: String,
+        val pwd: String,
+        val fingerprints: List<GroupFingerprint>,
+        val candidates: List<IceCandidate>,
+        val video: GroupVideoParams? = null,
+    ) : GroupAnswer {
         /** the sha-256 fingerprint the sfu's certificate must have */
         val fingerprint: GroupFingerprint get() = fingerprints.first { it.hash.equals("sha-256", ignoreCase = true) }
     }
@@ -21,18 +28,27 @@ internal sealed interface GroupAnswer {
 internal object GroupJoinPayload {
     /**
      * the params of `phone.joinGroupCall` byte for byte as tgcalls' json11 writes them: keys sorted, `", "` and `": "`
-     * between items, the ssrc as a signed int32 and our dtls side always passive
+     * between items, ssrcs as signed int32s and our dtls side always passive; our video's [ssrcGroups] when there are any
      */
-    fun serialize(ssrc: Long, ufrag: String, pwd: String, fingerprint: String): String = buildString {
+    fun serialize(ssrc: Long, ufrag: String, pwd: String, fingerprint: String, ssrcGroups: List<SsrcGroup> = emptyList()): String = buildString {
         append("{\"fingerprints\": [{\"fingerprint\": ").append(quote(fingerprint))
         append(", \"hash\": \"sha-256\", \"setup\": \"passive\"}], \"pwd\": ").append(quote(pwd))
         append(", \"ssrc\": ").append(ssrc.toInt())
+        if (ssrcGroups.isNotEmpty()) {
+            append(", \"ssrc-groups\": [")
+            ssrcGroups.forEachIndexed { index, group ->
+                if (index > 0) append(", ")
+                append("{\"semantics\": ").append(quote(group.semantics)).append(", \"sources\": [")
+                append(group.ssrcs.joinToString(", ") { it.toInt().toString() }).append("]}")
+            }
+            append(']')
+        }
         append(", \"ufrag\": ").append(quote(ufrag)).append('}')
     }
 
     /**
      * the params of `updateGroupCallConnection`; null when they are not understood or have no sha-256 fingerprint.
-     * candidates other than udp of component 1 with an ip literal are left out
+     * candidates other than udp of component 1 with an ip literal are left out; the `video` part when there is one
      */
     fun parse(params: String): GroupAnswer? {
         val json = runCatching { JSONObject(params) }.getOrNull() ?: return null
@@ -48,7 +64,23 @@ internal object GroupJoinPayload {
         if (parsed.none { it.hash.equals("sha-256", ignoreCase = true) }) return null
         val candidates = transport.optJSONArray("candidates")
         val list = (0 until (candidates?.length() ?: 0)).mapNotNull { i -> candidates?.optJSONObject(i)?.let(::candidate) }
-        return GroupAnswer.Rtc(ufrag, pwd, parsed, list)
+        return GroupAnswer.Rtc(ufrag, pwd, parsed, list, json.optJSONObject("video")?.let(::video))
+    }
+
+    // the sfu's endpoint for us, its payload types (a retransmission one with the `apt` it carries, as a string or a number) and extensions
+    private fun video(json: JSONObject): GroupVideoParams {
+        val types = json.optJSONArray("payload-types")
+        val payloadTypes = (0 until (types?.length() ?: 0)).mapNotNull { i ->
+            val item = types?.optJSONObject(i) ?: return@mapNotNull null
+            if (!item.has("id")) return@mapNotNull null
+            val apt = item.optJSONObject("parameters")?.opt("apt")?.toString()?.toIntOrNull()
+            GroupPayloadType(item.optInt("id"), item.optString("name"), apt.takeIf { item.optString("name").equals("rtx", ignoreCase = true) })
+        }
+        val extensions = json.optJSONArray("rtp-hdrexts")
+        val orientation = (0 until (extensions?.length() ?: 0)).firstNotNullOfOrNull { i ->
+            extensions?.optJSONObject(i)?.takeIf { it.optString("uri") == VideoOrientation.URI && it.has("id") }?.optInt("id")
+        }
+        return GroupVideoParams(json.optString("endpoint"), payloadTypes, orientation)
     }
 
     // every field a string, as the sfu sends them
@@ -64,8 +96,8 @@ internal object GroupJoinPayload {
         return IceCandidate(json.optString("foundation"), priority, InetSocketAddress(ip, port), type, related)
     }
 
-    // json11's escaping: control characters, quotes, backslashes and the two line separators
-    private fun quote(text: String): String = buildString {
+    /** [text] as a json string, escaped as json11 does: control characters, quotes, backslashes and the two line separators */
+    fun quote(text: String): String = buildString {
         append('"')
         for (ch in text) {
             when {

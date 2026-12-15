@@ -2,6 +2,7 @@ package cn.ellerotta.ktcalls.group
 
 import cn.ellerotta.ktcalls.ice.IceCandidate
 import cn.ellerotta.ktcalls.net.FakeInternet.Companion.address
+import cn.ellerotta.ktcalls.video.VideoCodec
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -19,6 +20,49 @@ class GroupJoinPayloadTest {
         assertEquals(
             "{\"fingerprints\": [{\"fingerprint\": \"AA\", \"hash\": \"sha-256\", \"setup\": \"passive\"}], \"pwd\": \"p\\\"w\\\\d\", \"ssrc\": 12345, \"ufrag\": \"u\"}",
             GroupJoinPayload.serialize(12345, "u", "p\"w\\d", "AA"),
+        )
+        // our video's groups between the ssrc and the ufrag, their ssrcs signed too
+        assertEquals(
+            "{\"fingerprints\": [{\"fingerprint\": \"AA\", \"hash\": \"sha-256\", \"setup\": \"passive\"}], \"pwd\": \"p\", \"ssrc\": 1, " +
+                "\"ssrc-groups\": [{\"semantics\": \"FID\", \"sources\": [-1294967296, 7]}], \"ufrag\": \"u\"}",
+            GroupJoinPayload.serialize(1, "u", "p", "AA", listOf(SsrcGroup(SsrcGroup.RETRANSMISSION, listOf(3_000_000_000L, 7)))),
+        )
+    }
+
+    @Test
+    fun theAnswersVideoGivesTheEndpointTheTypesAndTheOrientation() {
+        val answer = """
+            {"transport": {"candidates": [], "ufrag": "u", "pwd": "p", "fingerprints": [{"fingerprint": "AA", "setup": "active", "hash": "sha-256"}]},
+             "video": {"endpoint": "8a2f", "payload-types": [
+               {"id": 100, "name": "VP8", "clockrate": 90000, "channels": 0, "rtcp-fbs": [{"type": "nack"}]},
+               {"id": 101, "name": "rtx", "clockrate": 90000, "channels": 0, "parameters": {"apt": "100"}},
+               {"id": 102, "name": "VP9", "clockrate": 90000, "channels": 0},
+               {"id": 104, "name": "H264", "clockrate": 90000, "channels": 0, "parameters": {"packetization-mode": "1"}},
+               {"id": 105, "name": "rtx", "clockrate": 90000, "channels": 0, "parameters": {"apt": 104}}],
+              "rtp-hdrexts": [{"id": 2, "uri": "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time"}, {"id": 13, "uri": "urn:3gpp:video-orientation"}],
+              "server_sources": [-12]}}
+        """.trimIndent()
+        val video = (GroupJoinPayload.parse(answer) as GroupAnswer.Rtc).video!!
+        assertEquals("8a2f", video.endpoint)
+        assertEquals(13, video.orientationId)
+        assertEquals(VideoCodec.VP8, video.codecOf(100))
+        assertEquals(VideoCodec.H264, video.codecOf(104))
+        assertNull("not taken", video.codecOf(102))
+        assertNull("a retransmission type", video.codecOf(101))
+        assertEquals(100, video.retransmitted(101))
+        assertEquals(104, video.retransmitted(105))
+        assertNull(video.retransmitted(100))
+        assertEquals(100, video.payloadTypeOf(VideoCodec.VP8))
+        assertNull("an answer without video", (GroupJoinPayload.parse("{\"transport\": {\"ufrag\": \"u\", \"pwd\": \"p\", \"fingerprints\": [{\"fingerprint\": \"AA\", \"hash\": \"sha-256\"}]}}") as GroupAnswer.Rtc).video)
+    }
+
+    @Test
+    fun theConstraintsAreWrittenAsTgcallsDoes() {
+        val sources = listOf(SsrcGroup(SsrcGroup.RETRANSMISSION, listOf(1, 2)))
+        assertEquals(
+            "{\"colibriClass\": \"ReceiverVideoConstraints\", \"constraints\": {\"a\": {\"maxHeight\": 180}, \"b\\\"c\": {\"maxHeight\": 720}}, " +
+                "\"defaultConstraints\": {\"maxHeight\": 0}, \"onStageEndpoints\": [\"b\\\"c\"]}",
+            Colibri.receiverConstraints(listOf(GroupVideoChannel("b\"c", sources, VideoQuality.Full), GroupVideoChannel("a", sources, VideoQuality.Thumbnail))),
         )
     }
 
