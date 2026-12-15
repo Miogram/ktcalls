@@ -10,6 +10,7 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.os.Build
 import android.os.Process
+import android.view.Surface
 import cn.ellerotta.ktcalls.audio.OpusPacket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -22,14 +23,19 @@ import kotlin.concurrent.withLock
  * plays a live stream's downloaded parts in timestamp order on one decoding thread: the platform's `MediaExtractor`
  * over the part's bytes, `MediaCodec` for its first audio track, one media `AudioTrack`. the channels of an ogg part
  * are participants, so they are mixed to mono; a unified part keeps mono or stereo. an ogg part the extractor cannot
- * open (multichannel opus) is read with [OggOpus] and fed to an "audio/opus" decoder. only the parsers
- * ([BroadcastPart], [OggOpus]) are unit tested on the jvm; demuxing, decoding and playback were not run here
+ * open (multichannel opus) is read with [OggOpus] and fed to an "audio/opus" decoder. with a surface
+ * ([setVideoSurface]) the video of the unified parts and of stream mode's video parts ([enqueueVideo]) shows on it by
+ * the sound's clock ([StreamVideo]). only the parsers ([BroadcastPart], [OggOpus]) and the clock ([StreamClock]) are
+ * unit tested on the jvm; demuxing, decoding and playback were not run here
  */
 class StreamPlayer(private val context: Context, private val listener: Listener) {
     /** what the player tells, from its own thread; [onError] comes once for a run of parts that could not be played */
     interface Listener {
         fun onPlaying(playing: Boolean)
         fun onError(reason: String)
+
+        /** the video's size as it shows, turned as it was filmed; again whenever it changes */
+        fun onVideoSize(width: Int, height: Int) {}
     }
 
     private class Part(val timestampMs: Long, val data: ByteArray, val unified: Boolean)
@@ -54,6 +60,9 @@ class StreamPlayer(private val context: Context, private val listener: Listener)
     private var partFrames = 0L
     private var playing = false
     private var failing = false
+    private val clock = StreamClock()
+    @Volatile private var currentPartMs = 0L
+    private val video = StreamVideo(::heardMs, { width, height -> listener.onVideoSize(width, height) }, { listener.onError(it) })
     private val thread = Thread(::loop, "ktcalls-stream").apply { start() }
 
     /** a downloaded part: [unified] true for an rtmp part (header + container), false for a stream-mode "ogg" audio part */
@@ -65,7 +74,14 @@ class StreamPlayer(private val context: Context, private val listener: Listener)
             while (queue.firstKey() < newestMs - MAX_LAG_MS) queue.pollFirstEntry()
             changed.signal()
         }
+        if (unified) video.enqueue(timestampMs, data)
     }
+
+    /** where the video shows, null for none: without one no video is decoded */
+    fun setVideoSurface(surface: Surface?) = video.setSurface(surface)
+
+    /** stream mode's video part of one channel at [timestampMs] (header + container), shown with the sound of that time */
+    fun enqueueVideo(timestampMs: Long, data: ByteArray) = video.enqueue(timestampMs, data)
 
     /**
      * audio queued and not yet played: the parts waiting (each as long as the last one played), the rest of the
@@ -84,6 +100,7 @@ class StreamPlayer(private val context: Context, private val listener: Listener)
             queue.clear()
             changed.signalAll()
         }
+        video.stop()
         if (Thread.currentThread() !== thread) thread.join(STOP_WAIT_MS)
     }
 
@@ -113,6 +130,7 @@ class StreamPlayer(private val context: Context, private val listener: Listener)
 
     private fun play(part: Part) {
         partFrames = 0
+        currentPartMs = part.timestampMs
         currentLeftMs = partMs
         val failure = try {
             decode(part)
@@ -134,7 +152,7 @@ class StreamPlayer(private val context: Context, private val listener: Listener)
     private fun decode(part: Part): String? {
         if (part.unified) {
             val broadcast = BroadcastPart.parse(part.data) ?: return "no unified part header"
-            return extract(broadcast.audio, mixToMono = false)
+            return extract(broadcast.media, mixToMono = false)
         }
         val failure = extract(part.data, mixToMono = true) ?: return null
         // once some of it played, trying again would repeat that audio
@@ -269,6 +287,7 @@ class StreamPlayer(private val context: Context, private val listener: Listener)
         val outChannels = if (mixToMono || channels > 2) 1 else channels
         val samples = if (outChannels == channels) pcm else mix(pcm, channels)
         val t = trackFor(rate, outChannels)
+        if (partFrames == 0L) clock.mark(writtenFrames, currentPartMs)
         var offset = 0
         while (running && offset < samples.size) {
             val written = t.write(samples, offset, samples.size - offset, AudioTrack.WRITE_NON_BLOCKING)
@@ -327,9 +346,17 @@ class StreamPlayer(private val context: Context, private val listener: Listener)
             error("no audio track for $rate hz, $channels channels")
         }
         created.play()
+        clock.reset()
         writtenFrames = 0
         track = created
         return created
+    }
+
+    /** the stream time heard now, null before any sound */
+    private fun heardMs(): Long? {
+        val t = track ?: return null
+        val head = runCatching { t.playbackHeadPosition }.getOrNull() ?: return null
+        return clock.at(head.toLong() and 0xffffffffL, t.sampleRate)
     }
 
     private fun pendingFrames(): Int {
@@ -345,19 +372,6 @@ class StreamPlayer(private val context: Context, private val listener: Listener)
 
     private fun nanos(value: Long): ByteBuffer = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(value).apply { flip() }
 
-    private class BytesSource(private val bytes: ByteArray) : MediaDataSource() {
-        override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
-            if (position >= bytes.size) return -1
-            val count = minOf(size.toLong(), bytes.size - position).toInt()
-            System.arraycopy(bytes, position.toInt(), buffer, offset, count)
-            return count
-        }
-
-        override fun getSize(): Long = bytes.size.toLong()
-
-        override fun close() {}
-    }
-
     private companion object {
         const val SEGMENT_MS = 1000L
         const val MAX_LAG_MS = 10_000L
@@ -369,4 +383,18 @@ class StreamPlayer(private val context: Context, private val listener: Listener)
         const val TRACK_BUFFER_MS = 500
         const val OPUS_RATE = 48_000
     }
+}
+
+/** a part's bytes for the platform's extractor */
+internal class BytesSource(private val bytes: ByteArray) : MediaDataSource() {
+    override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+        if (position >= bytes.size) return -1
+        val count = minOf(size.toLong(), bytes.size - position).toInt()
+        System.arraycopy(bytes, position.toInt(), buffer, offset, count)
+        return count
+    }
+
+    override fun getSize(): Long = bytes.size.toLong()
+
+    override fun close() {}
 }

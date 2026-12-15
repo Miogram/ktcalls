@@ -10,7 +10,7 @@ class BroadcastPartTest {
     private val media = ByteArray(40) { (it * 3).toByte() }
 
     @Test
-    fun aHeaderGivesTheContainerTheEventAndTheAudio() {
+    fun aHeaderGivesTheContainerTheEventAndTheMedia() {
         val header = header(container = "mp4", activeMask = 5, offset = 0, endpointId = "endpoint-1", rotation = 90, extra = 7)
         // signature, "mp4" in four bytes, the mask, the count, the offset, "endpoint-1" padded to twelve, rotation, extra
         assertEquals(4 + 4 + 4 + 4 + 4 + 12 + 4 + 4, header.size)
@@ -19,13 +19,13 @@ class BroadcastPartTest {
         assertEquals("mp4", part.container)
         assertEquals(5, part.activeMask)
         assertEquals(BroadcastPart.Event(0, "endpoint-1", 90, 7), part.event)
-        assertArrayEquals(media, part.audio)
+        assertArrayEquals(media, part.media)
     }
 
     @Test
-    fun theAudioStartsAtTheEventOffsetAfterTheHeader() {
+    fun theMediaStartsAtTheEventOffsetAfterTheHeader() {
         val part = BroadcastPart.parse(header(offset = 16) + media)!!
-        assertArrayEquals(media.copyOfRange(16, media.size), part.audio)
+        assertArrayEquals(media.copyOfRange(16, media.size), part.media)
     }
 
     @Test
@@ -39,7 +39,7 @@ class BroadcastPartTest {
         val part = BroadcastPart.parse(header + media)!!
         assertEquals(container, part.container)
         assertEquals(endpoint, part.event.endpointId)
-        assertArrayEquals(media, part.audio)
+        assertArrayEquals(media, part.media)
     }
 
     @Test

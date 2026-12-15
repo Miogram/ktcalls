@@ -1,14 +1,15 @@
 package cn.ellerotta.ktcalls.stream
 
 /**
- * a unified (rtmp) broadcast part as tgcalls reads it: a header (signature, container name, active mask, one event)
- * and the media after it, of which [audio] is the event's slice in the [container] format (usually "mp4")
+ * a broadcast part as tgcalls' `VideoStreamingPart` reads it: a header (signature, container name, active mask, one
+ * event) and the media after it, of which [media] is the event's slice in the [container] format (usually "mp4"): an
+ * rtmp stream's unified part (its audio and video) or stream mode's video of one channel
  */
 class BroadcastPart(
     val container: String,
     val activeMask: Int,
     val event: Event,
-    val audio: ByteArray,
+    val media: ByteArray,
 ) {
     /** where the event's media starts after the header, its endpoint, rotation in degrees and an extra value */
     data class Event(val offset: Int, val endpointId: String, val rotation: Int, val extra: Int)
