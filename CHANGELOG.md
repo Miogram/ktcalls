@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- srtp is native: `SrtpContext`'s aes-cm/hmac-sha1-80 and aes-128-gcm srtp and srtcp, key derivation, rollover counters and replay windows are rust (`src/main/rust`, rustcrypto's `aes`, `ctr`, `hmac`, `sha1`, `aes-gcm`), with the keys expanded once per context and one native call per packet; the aar carries `libktcalls.so` for arm64-v8a, armeabi-v7a, x86_64 and x86 and building it needs cargo with those android targets. `SrtpContext` is `AutoCloseable`: `close` frees it, a closed context refuses packets; the engines close theirs. the kotlin (jca) srtp is gone (journal 0011, miogram's journal 1736)
+- srtp is native: `SrtpContext`'s aes-cm/hmac-sha1-80 and aes-128-gcm srtp and srtcp, key derivation, rollover counters and replay windows are rust (`src/main/rust`, rustcrypto's `aes`, `ctr`, `hmac`, `sha1`, `aes-gcm`), with the keys expanded once per context and one native call per packet; the aar carries `libktcalls.so` for arm64-v8a, armeabi-v7a, x86_64 and x86 and building it needs cargo with those android targets. `SrtpContext` is `AutoCloseable`: `close` frees it, a closed context refuses packets; the engines close theirs. a panic in the native code does not end the app: it is thrown into java as an `IllegalStateException` and the packet is refused like a damaged one. the kotlin (jca) srtp is gone (journal 0011, miogram's journal 1736)
 
 ## [0.2.1] - 2026-11-29
 

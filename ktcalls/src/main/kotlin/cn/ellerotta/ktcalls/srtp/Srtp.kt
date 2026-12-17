@@ -20,8 +20,8 @@ class SrtpKeys(val encryption: ByteArray, val salt: ByteArray, val auth: ByteArr
  * one direction of srtp and srtcp under [profile] (rfc 3711, rfc 7714): [protectRtp]/[protectRtcp] for what we send,
  * [unprotectRtp]/[unprotectRtcp] for what we receive, with the rollover counter of each ssrc and a 64 packet replay
  * window. the crypto is ktcalls' native library (`src/main/rust`): the keys are expanded once here, each packet is one
- * native call. [close] frees the native state; a closed context refuses every packet. calls from several threads take
- * turns
+ * native call. [close] frees the native state; a closed context refuses every packet, as it refuses a packet the native
+ * side panicked on (thrown as an `IllegalStateException`). calls from several threads take turns
  */
 class SrtpContext(profile: SrtpProfile, rtpKeys: SrtpKeys, rtcpKeys: SrtpKeys) : AutoCloseable {
     private var handle: Long = run {
@@ -41,19 +41,29 @@ class SrtpContext(profile: SrtpProfile, rtpKeys: SrtpKeys, rtcpKeys: SrtpKeys) :
 
     /** the srtp packet of the rtp [packet], null when it is not rtp */
     @Synchronized
-    fun protectRtp(packet: ByteArray): ByteArray? = if (handle == 0L) null else SrtpNative.protectRtp(handle, packet)
+    fun protectRtp(packet: ByteArray): ByteArray? = refusing { SrtpNative.protectRtp(it, packet) }
 
     /** the rtp packet in the srtp [packet], null when it fails authentication, is a replay or is not srtp */
     @Synchronized
-    fun unprotectRtp(packet: ByteArray): ByteArray? = if (handle == 0L) null else SrtpNative.unprotectRtp(handle, packet)
+    fun unprotectRtp(packet: ByteArray): ByteArray? = refusing { SrtpNative.unprotectRtp(it, packet) }
 
     /** the srtcp packet of the rtcp [packet], encrypted, with the next srtcp index of its sender ssrc */
     @Synchronized
-    fun protectRtcp(packet: ByteArray): ByteArray? = if (handle == 0L) null else SrtpNative.protectRtcp(handle, packet)
+    fun protectRtcp(packet: ByteArray): ByteArray? = refusing { SrtpNative.protectRtcp(it, packet) }
 
     /** the rtcp packet in the srtcp [packet], null when it fails authentication or is a replay */
     @Synchronized
-    fun unprotectRtcp(packet: ByteArray): ByteArray? = if (handle == 0L) null else SrtpNative.unprotectRtcp(handle, packet)
+    fun unprotectRtcp(packet: ByteArray): ByteArray? = refusing { SrtpNative.unprotectRtcp(it, packet) }
+
+    // a closed context and a native panic (its IllegalStateException) refuse the packet, as a bad one is refused
+    private inline fun refusing(call: (Long) -> ByteArray?): ByteArray? {
+        if (handle == 0L) return null
+        return try {
+            call(handle)
+        } catch (_: IllegalStateException) {
+            null
+        }
+    }
 
     /** frees the native state; packets after it are refused */
     @Synchronized

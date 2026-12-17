@@ -13,8 +13,15 @@ tests that never ships
 
 - `src/main/rust`, the crate `ktcalls` (`libktcalls.so`): rustcrypto's `aes` 0.9.4, `ctr` 0.10.1, `hmac` 0.13.0,
   `sha1` 0.11.0, `aes-gcm` 0.11.1 and `jni` 0.22.5, each pinned, `Cargo.lock` committed. release profile at
-  `opt-level` 3, fat lto, one codegen unit, `panic = "abort"`; nothing on the jni path panics, a bad key length or a
-  refused packet comes back as 0 or null
+  `opt-level` 3, fat lto, one codegen unit, `panic = "unwind"` (as miogram's libyoshi); a bad key length or a refused
+  packet comes back as 0 or null
+- srtp reads what the network sends, so a panic (a parser bug, an index out of bounds) must not end the app mid-call:
+  every jni entry runs inside `entry` (`lib.rs`), which catches the unwind (`catch_unwind`, in `guarded`) and throws
+  it into java as an `IllegalStateException` with the panic's message, the entry returning 0 or null. `SrtpContext`'s
+  four packet calls take that exception as a refused packet (null), the path a damaged packet or a closed context
+  already takes; the context stays usable, its state is rust's and memory safe after an unwind. a panic while making a
+  context or deriving a key leaves as the exception, like the key checks' own. a jni failure stays jni's
+  `RuntimeException`
 - `srtp.rs`: one direction of srtp and srtcp under aes_cm_128_hmac_sha1_80 and aead_aes_128_gcm, ported from the
   kotlin it replaces (and ktbench's `srtp.rs`) with the same behaviour: the rfc 3711 4.3.3 key derivation, the
   rollover counter of each ssrc (appendix a's estimate when receiving, a wrap of our own sequence when sending), the 64
@@ -46,21 +53,23 @@ tests that never ships
 
 ## verification
 
-`cargo test` on the mac: the 8 rust tests (rfc 3711 b.3 key derivation, b.2 keystream, the aes-cm rtp and srtcp
-reference vectors, rfc 7714 16.1.1 and 17.1, round trips at 160 and 1,100 bytes under both profiles with a damaged tag
-and a replay refused each time, the rollover counter across a wrap with reordering and a packet of the old counter
-refused, wrong key lengths and non-rtp refused) pass, `cargo clippy --all-targets` is clean
+`cargo test` on the mac, in the test profile and with `--release` (unwinding as shipped): the 9 rust tests (rfc 3711
+b.3 key derivation, b.2 keystream, the aes-cm rtp and srtcp reference vectors, rfc 7714 16.1.1 and 17.1, round trips
+at 160 and 1,100 bytes under both profiles with a damaged tag and a replay refused each time, the rollover counter
+across a wrap with reordering and a packet of the old counter refused, wrong key lengths and non-rtp refused, a panic
+in the entries' guard an error with its message, not an abort) pass, `cargo clippy --all-targets` is clean
 
-on the build pc, `./gradlew :ktcalls:testDebugUnitTest :ktcalls:assembleRelease`: 137 tests, 0 failures, every engine
+on the build pc, `./gradlew :ktcalls:testDebugUnitTest :ktcalls:assembleRelease --rerun-tasks`: 137 tests, 0 failures, every engine
 test (calls, voice chats, dtls) through the host library; `SrtpTest` 10 (2 new). the release aar carries
 `jni/<abi>/libktcalls.so` for the four abis and nothing of the host. through miogram's build
 (`/tmp/wt-srtpnative-gradle.sh :app:assembleProdDebug :app:testProdDebugUnitTest --tests app.miogram.KtCallsEngineTest`)
 the debug apk has `lib/arm64-v8a`, `lib/armeabi-v7a`, `lib/x86_64` and `lib/x86/libktcalls.so` (stored), no host
 library; miogram's jvm tests touch no srtp, so it needs no wiring
 
-sizes, stripped: arm64-v8a 445,752 bytes, armeabi-v7a 327,216, x86_64 514,880, x86 531,608 (1.8 MB stored in the apk
-across the four). seven exported symbols, the jni functions; arm64's `.text` is 347 kB (rustcrypto's aes and polyval
-carry both their armv8 and their portable code, chosen at run time)
+sizes, stripped, with `panic = "unwind"`: arm64-v8a 485,408 bytes, armeabi-v7a 349,688, x86_64 551,112, x86 571,708
+(2.0 MB stored in the apk across the four); with `abort` they were 445,752, 327,216, 514,880 and 531,608, so unwinding
+costs 39,656, 22,472, 36,232 and 40,100 bytes (138 kB across the four). seven exported symbols, the jni functions;
+most of each is code (rustcrypto's aes and polyval carry both their armv8 and their portable code, chosen at run time)
 
 not measured here: the time per packet on a phone (ktbench's 3.4 to 6.9 µs is the same code), a real call
 

@@ -20,4 +20,5 @@ jni = "=0.22.5"
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+# srtp reads network input: a panic unwinds to the jni entry and is thrown into java (src/lib.rs, entry)
+panic = "unwind"
