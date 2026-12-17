@@ -4,23 +4,20 @@ import org.bouncycastle.asn1.ASN1EncodableVector
 import org.bouncycastle.asn1.ASN1Integer
 import org.bouncycastle.asn1.DERBitString
 import org.bouncycastle.asn1.DERSequence
-import org.bouncycastle.asn1.sec.SECObjectIdentifiers
 import org.bouncycastle.asn1.x500.X500Name
 import org.bouncycastle.asn1.x509.AlgorithmIdentifier
 import org.bouncycastle.asn1.x509.Certificate
+import org.bouncycastle.asn1.x509.SubjectPublicKeyInfo
 import org.bouncycastle.asn1.x509.Time
 import org.bouncycastle.asn1.x509.V3TBSCertificateGenerator
 import org.bouncycastle.asn1.x9.X9ObjectIdentifiers
 import org.bouncycastle.crypto.digests.SHA256Digest
-import org.bouncycastle.crypto.ec.CustomNamedCurves
 import org.bouncycastle.crypto.generators.ECKeyPairGenerator
-import org.bouncycastle.crypto.params.ECNamedDomainParameters
 import org.bouncycastle.crypto.params.ECKeyGenerationParameters
 import org.bouncycastle.crypto.params.ECPrivateKeyParameters
 import org.bouncycastle.crypto.params.ECPublicKeyParameters
 import org.bouncycastle.crypto.signers.ECDSASigner
 import org.bouncycastle.crypto.signers.HMacDSAKCalculator
-import org.bouncycastle.crypto.util.SubjectPublicKeyInfoFactory
 import java.math.BigInteger
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -38,9 +35,8 @@ class DtlsCertificate private constructor(val privateKey: ECPrivateKeyParameters
         private const val DAY_MS = 86_400_000L
 
         fun generate(random: SecureRandom = SecureRandom()): DtlsCertificate {
-            val curve = CustomNamedCurves.getByOID(SECObjectIdentifiers.secp256r1)
             // a named curve: webrtc's boringssl takes no explicit parameters
-            val domain = ECNamedDomainParameters(SECObjectIdentifiers.secp256r1, curve)
+            val domain = DtlsCrypto.P256
             val generator = ECKeyPairGenerator().apply { init(ECKeyGenerationParameters(domain, random)) }
             val pair = generator.generateKeyPair()
             val publicKey = pair.public as ECPublicKeyParameters
@@ -55,7 +51,10 @@ class DtlsCertificate private constructor(val privateKey: ECPrivateKeyParameters
                 setStartDate(Time(Date(now - DAY_MS)))
                 setEndDate(Time(Date(now + 30 * DAY_MS)))
                 setSignature(signature)
-                setSubjectPublicKeyInfo(SubjectPublicKeyInfoFactory.createSubjectPublicKeyInfo(publicKey))
+                // as bouncy castle's SubjectPublicKeyInfoFactory writes a key on a named curve
+                setSubjectPublicKeyInfo(
+                    SubjectPublicKeyInfo(AlgorithmIdentifier(X9ObjectIdentifiers.id_ecPublicKey, domain.name), publicKey.q.getEncoded(false)),
+                )
             }.generateTBSCertificate()
             val tbsDer = tbs.getEncoded("DER")
             val digest = SHA256Digest().let { d -> ByteArray(32).also { d.update(tbsDer, 0, tbsDer.size); d.doFinal(it, 0) } }

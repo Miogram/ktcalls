@@ -11,11 +11,14 @@ import org.bouncycastle.tls.DTLSServerProtocol
 import org.bouncycastle.tls.DTLSTransport
 import org.bouncycastle.tls.DatagramTransport
 import org.bouncycastle.tls.DefaultTlsClient
+import org.bouncycastle.tls.DefaultTlsCredentialedSigner
 import org.bouncycastle.tls.DefaultTlsServer
 import org.bouncycastle.tls.HashAlgorithm
+import org.bouncycastle.tls.NamedGroup
 import org.bouncycastle.tls.ProtocolVersion
 import org.bouncycastle.tls.SignatureAlgorithm
 import org.bouncycastle.tls.SignatureAndHashAlgorithm
+import org.bouncycastle.tls.SignatureScheme
 import org.bouncycastle.tls.TlsAuthentication
 import org.bouncycastle.tls.TlsContext
 import org.bouncycastle.tls.TlsCredentialedSigner
@@ -25,9 +28,7 @@ import org.bouncycastle.tls.TlsSRTPUtils
 import org.bouncycastle.tls.TlsServerCertificate
 import org.bouncycastle.tls.UseSRTPData
 import org.bouncycastle.tls.crypto.TlsCryptoParameters
-import org.bouncycastle.tls.crypto.impl.bc.BcDefaultTlsCredentialedSigner
-import org.bouncycastle.tls.crypto.impl.bc.BcTlsCertificate
-import org.bouncycastle.tls.crypto.impl.bc.BcTlsCrypto
+import org.bouncycastle.tls.crypto.impl.bc.BcTlsECDSA13Signer
 import java.security.SecureRandom
 import java.util.Hashtable
 import java.util.Vector
@@ -36,9 +37,10 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 
 /**
- * dtls 1.2 for dtls-srtp (rfc 5764) on bouncy castle's tls (bctls, its lightweight crypto, no jca provider): as client
- * or server ([client] follows the sdp's `a=setup`), our [certificate] on both sides, the peer's checked against the
- * sdp fingerprint [remoteFingerprint] gives, use_srtp with aes-gcm and aes-cm/hmac-sha1-80, ecdhe-ecdsa with aes-gcm.
+ * dtls 1.2 for dtls-srtp (rfc 5764) on bouncy castle's tls (bctls, its lightweight crypto cut to webrtc's needs in
+ * [DtlsCrypto], no jca provider): as client or server ([client] follows the sdp's `a=setup`), our [certificate] on both
+ * sides, the peer's checked against the sdp fingerprint [remoteFingerprint] gives, use_srtp with aes-gcm and
+ * aes-cm/hmac-sha1-80, ecdhe (x25519, p-256, p-384) with ecdsa or rsa and aes-gcm or chacha20-poly1305.
  * the handshake runs on its own thread over the records [receive] hands in and [send] carries out; then
  * [Listener.onConnected] gets the profile and the keying material ("EXTRACTOR-dtls_srtp"), and the thread goes on
  * reading application data (sctp) for [Listener.onData] until [close]. callbacks come from that thread
@@ -59,7 +61,7 @@ class DtlsTransport(
 
     private val incoming = LinkedBlockingQueue<ByteArray>()
     private val outgoing = ConcurrentLinkedQueue<ByteArray>()
-    private val crypto = BcTlsCrypto(SecureRandom())
+    private val crypto = DtlsCrypto(SecureRandom())
     @Volatile private var closed = false
     @Volatile private var transport: DTLSTransport? = null
     private var thread: Thread? = null
@@ -135,12 +137,12 @@ class DtlsTransport(
     }
 
     private fun localCertificate(context: TlsContext): Certificate =
-        Certificate(arrayOf(BcTlsCertificate(crypto, certificate.der)))
+        Certificate(arrayOf(crypto.createCertificate(certificate.der)))
 
-    private fun signer(context: TlsContext): TlsCredentialedSigner = BcDefaultTlsCredentialedSigner(
+    // the signer bctls' BcDefaultTlsCredentialedSigner picks for this key and algorithm, without its other key types
+    private fun signer(context: TlsContext): TlsCredentialedSigner = DefaultTlsCredentialedSigner(
         TlsCryptoParameters(context),
-        crypto,
-        certificate.privateKey,
+        BcTlsECDSA13Signer(crypto, certificate.privateKey, SignatureScheme.ecdsa_secp256r1_sha256),
         localCertificate(context),
         SignatureAndHashAlgorithm(HashAlgorithm.sha256, SignatureAlgorithm.ecdsa),
     )
@@ -200,6 +202,16 @@ class DtlsTransport(
         override fun getSupportedCipherSuites(): IntArray = SERVER_SUITES
         override fun getHandshakeTimeoutMillis() = HANDSHAKE_TIMEOUT_MS
         override fun getECDSASignerCredentials(): TlsCredentialedSigner = signer(context)
+
+        // ecdhe on the first of the client's groups we can do ([DtlsCrypto.GROUPS]), p-256 for a client that names
+        // none: bctls' own server takes the first curve the client names, any curve
+        private fun commonGroups(): List<Int> =
+            context.securityParametersHandshake.clientSupportedGroups?.filter { it in DtlsCrypto.GROUPS } ?: listOf(NamedGroup.secp256r1)
+
+        override fun getSupportedGroups(): IntArray = DtlsCrypto.GROUPS.clone()
+        override fun getMaximumNegotiableCurveBits(): Int = commonGroups().maxOfOrNull(NamedGroup::getCurveBits) ?: 0
+        override fun selectECDH(minimumCurveBits: Int): Int =
+            commonGroups().firstOrNull { NamedGroup.getCurveBits(it) >= minimumCurveBits } ?: -1
 
         override fun processClientExtensions(clientExtensions: Hashtable<*, *>?) {
             super.processClientExtensions(clientExtensions)
