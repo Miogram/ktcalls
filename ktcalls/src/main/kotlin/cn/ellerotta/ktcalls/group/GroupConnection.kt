@@ -175,6 +175,8 @@ internal class GroupConnection(
         bySsrc.clear()
         sctp?.close()
         dtls?.close()
+        srtpSend?.close()
+        srtpReceive?.close()
         ice.close()
     }
 
@@ -286,7 +288,9 @@ internal class GroupConnection(
         dtls = null
         sctp?.close()
         sctp = null
+        srtpSend?.close()
         srtpSend = null
+        srtpReceive?.close()
         srtpReceive = null
         if (secured) {
             secured = false

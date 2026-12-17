@@ -133,6 +133,8 @@ class FakeSfu(internet: FakeInternet, private val loop: EventLoop, joinPayload: 
         loop.post {
             sctp?.close()
             dtls?.close()
+            srtpSend?.close()
+            srtpReceive?.close()
             socket.close()
         }
     }

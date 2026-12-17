@@ -1,5 +1,6 @@
 plugins {
     alias(libs.plugins.android.library)
+    alias(libs.plugins.rust.android)
     `maven-publish`
 }
 
@@ -10,6 +11,7 @@ group = "cn.ellerotta.ktcalls"
 android {
     namespace = "cn.ellerotta.ktcalls"
     compileSdk = 37
+    ndkVersion = "29.0.14206865"
 
     defaultConfig {
         minSdk = 31
@@ -50,6 +52,43 @@ afterEvaluate {
             }
         }
     }
+}
+
+// the rust of srtp (src/main/rust, journal 0011): the four android abis into the aar by rust-android-gradle, as miogram's
+// core/pixels builds its own
+val cargoBinary = providers.gradleProperty("cargo").orNull
+    ?: System.getenv("CARGO")
+    ?: File(System.getProperty("user.home"), ".cargo/bin/cargo").takeIf { it.exists() }?.path
+    ?: "cargo"
+val cargoOutput = providers.environmentVariable("CARGO_TARGET_DIR").orNull
+    ?: layout.buildDirectory.dir("cargo").get().asFile.path
+
+cargo {
+    module = "src/main/rust"
+    libname = "ktcalls"
+    targets = listOf("arm", "arm64", "x86", "x86_64")
+    profile = "release"
+    pythonCommand = "python3"
+    cargoCommand = cargoBinary
+    targetDirectory = cargoOutput
+    extraCargoBuildArguments = listOf("--locked", "--lib", "--target-dir", cargoOutput)
+}
+
+// the host's build of the same library for the jvm tests only: a task of its own, which no apk, aar or publication
+// depends on, so the host library never goes into one
+val hostLibrary = File(cargoOutput, "release/" + System.mapLibraryName("ktcalls"))
+val cargoHostLibrary = tasks.register<Exec>("cargoHostLibrary") {
+    workingDir = file("src/main/rust")
+    commandLine(cargoBinary, "build", "--release", "--locked", "--lib", "--target-dir", cargoOutput)
+    inputs.dir("src/main/rust/src")
+    inputs.files("src/main/rust/Cargo.toml", "src/main/rust/Cargo.lock")
+    outputs.file(hostLibrary)
+}
+
+tasks.withType<Test>().configureEach {
+    dependsOn(cargoHostLibrary)
+    inputs.file(hostLibrary).withPathSensitivity(PathSensitivity.NONE)
+    systemProperty("ktcalls.library", hostLibrary.path)
 }
 
 dependencies {

@@ -6,6 +6,8 @@ junit = "4.13.2"
 # bouncy castle's dtls 1.2 (mit), the dtls-srtp handshake (journal 1116 of miogram)
 bouncycastle = "1.87"
 orgJson = "20260814"
+# rust-android-gradle drives cargo for ktcalls' rust (src/main/rust), as in miogram's catalog
+rustAndroid = "0.11.0"
 
 [libraries]
 junit = { module = "junit:junit", version.ref = "junit" }
@@ -15,3 +17,4 @@ org-json = { module = "org.json:json", version.ref = "orgJson" }
 [plugins]
 android-library = { id = "com.android.library", version.ref = "agp" }
 kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }
+rust-android = { id = "org.mozilla.rust-android-gradle.rust-android", version.ref = "rustAndroid" }

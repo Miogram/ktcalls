@@ -16,6 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - licence: ktcalls is free software under the gnu general public license, version 3 only (`GPL-3.0-only`): the `LICENSE` file, a licence section in the readme and the licence in the published pom (journal 0007)
 - voice chats: `GroupCall.Listener.onStep` tells each step of a join once (`IceConnected`, `Secured`, `AudioStarted`, `FirstAudio`), for the app's timing of how long joining takes (journal 0006, miogram's journal 1141)
 
+### Changed
+
+- srtp is native: `SrtpContext`'s aes-cm/hmac-sha1-80 and aes-128-gcm srtp and srtcp, key derivation, rollover counters and replay windows are rust (`src/main/rust`, rustcrypto's `aes`, `ctr`, `hmac`, `sha1`, `aes-gcm`), with the keys expanded once per context and one native call per packet; the aar carries `libktcalls.so` for arm64-v8a, armeabi-v7a, x86_64 and x86 and building it needs cargo with those android targets. `SrtpContext` is `AutoCloseable`: `close` frees it, a closed context refuses packets; the engines close theirs. the kotlin (jca) srtp is gone (journal 0011, miogram's journal 1736)
+
 ## [0.2.1] - 2026-11-29
 
 ### Security

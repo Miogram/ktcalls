@@ -215,6 +215,8 @@ internal class CallConnection(
             videoTimer?.cancel()
             sctp?.close()
             dtls?.close()
+            srtpSend?.close()
+            srtpReceive?.close()
             if (::ice.isInitialized) ice.close()
             record("stopped")
         }

@@ -94,6 +94,38 @@ class SrtpTest {
     }
 
     @Test
+    fun audioAndVideoPacketsRoundTripAndDamagedTagsAreRefused() {
+        for (profile in SrtpProfile.entries) {
+            val material = ByteArray(profile.keyingMaterialLength) { (it * 13).toByte() }
+            val (send, _) = SrtpContext.fromKeyingMaterial(profile, material, dtlsClient = true)
+            val (_, receive) = SrtpContext.fromKeyingMaterial(profile, material, dtlsClient = false)
+            for (seq in 0 until 200) {
+                val size = if (seq % 2 == 0) 160 else 1100
+                val rtp = hex("806f") + byteArrayOf((seq shr 8).toByte(), seq.toByte()) + hex("0000000112345678") + ByteArray(size) { (it * 3 + seq).toByte() }
+                val sealed = send.protectRtp(rtp)!!
+                assertEquals(rtp.size + profile.tagLength, sealed.size)
+                val damaged = sealed.copyOf().also { it[it.size - 1] = (it[it.size - 1].toInt() xor 0x80).toByte() }
+                assertNull("$profile $seq: a damaged tag", receive.unprotectRtp(damaged))
+                assertArrayEquals("$profile $seq", rtp, receive.unprotectRtp(sealed))
+                assertNull("$profile $seq: a replay", receive.unprotectRtp(sealed))
+            }
+            send.close()
+            receive.close()
+        }
+    }
+
+    @Test
+    fun aClosedContextRefusesPackets() {
+        val context = SrtpContext.fromMaster(SrtpProfile.AEAD_AES_128_GCM, masterKey, masterSalt.copyOf(12))
+        val rtp = hex("80e00001000000641234567801020304050607")
+        assertNotNull(context.protectRtp(rtp))
+        context.close()
+        context.close()
+        assertNull(context.protectRtp(rtp))
+        assertNull(context.unprotectRtcp(ByteArray(40)))
+    }
+
+    @Test
     fun sequenceWrapAndReorderStayInStep() {
         val material = ByteArray(SrtpProfile.AES_CM_128_HMAC_SHA1_80.keyingMaterialLength) { (it * 7).toByte() }
         val (send, _) = SrtpContext.fromKeyingMaterial(SrtpProfile.AES_CM_128_HMAC_SHA1_80, material, true)

@@ -3,8 +3,8 @@
 [![licence: gpl-3.0-only](https://img.shields.io/badge/licence-GPL--3.0--only-475d92)](LICENSE)
 
 telegram's 1:1 call protocol (library version 10.0.0) as a webrtc peer in kotlin for android (minSdk 31), with no
-native code and no google webrtc: the media path is kotlin on the platform's audio recorder, player, opus codec and
-h.264 and vp8 video codecs, and bouncy castle's dtls 1.2
+google webrtc: the media path is kotlin on the platform's audio recorder, player, opus codec and h.264 and vp8 video
+codecs, and bouncy castle's dtls 1.2; srtp is a small rust library (`src/main/rust`, `libktcalls.so`, rustcrypto)
 
 - `KtCall`: the android wrapper an app drives (`KtCallConfig`, `RtcServer`)
 - `CallConnection`: negotiation (renegotiated as either side's camera turns on or off), ice, dtls-srtp, the data channel,
@@ -42,7 +42,10 @@ ktcalls, has none, else the coordinates are not unique in the app's composite); 
 
 ## build and test
 
-needs jdk 17 and the android sdk with platform 37 (`sdk.dir` in `local.properties` or `ANDROID_HOME`)
+needs jdk 17, the android sdk with platform 37 and ndk 29.0.14206865 (`sdk.dir` in `local.properties` or
+`ANDROID_HOME`), python 3 and rust with cargo and the targets `aarch64-linux-android`, `armv7-linux-androideabi`,
+`x86_64-linux-android` and `i686-linux-android` (rust-android-gradle builds them into the aar; the jvm tests build
+the library for the host too, never into the aar)
 
 ```
 ./gradlew :ktcalls:testDebugUnitTest      # everything, jvm only (docs/TESTING.md)
@@ -53,7 +56,8 @@ needs jdk 17 and the android sdk with platform 37 (`sdk.dir` in `local.propertie
 from the app's build the same tasks are `:ktcalls:ktcalls:<task>`
 
 third party: bouncy castle 1.87 (`bctls`, `bcprov`, `bcutil`, the bouncy castle licence, mit; maven central
-`org.bouncycastle`)
+`org.bouncycastle`); in the native library rustcrypto's `aes`, `ctr`, `hmac`, `sha1`, `aes-gcm` and the `jni` crate
+(mit or apache 2.0; versions in `src/main/rust/Cargo.lock`)
 
 ## history
 
@@ -69,4 +73,5 @@ commits: one lowercase conventional commit subject per change, `type(scope): sub
 ktcalls is free software under the [gnu general public license, version 3 only](LICENSE) (`GPL-3.0-only`). an
 app that ships ktcalls is a combined work and must be distributed under terms compatible with the gpl version 3,
 with its corresponding source. code under the gpl version 2 "or later" may be combined with it (used under
-version 3); code under "gpl version 2 only" may not. bouncy castle's mit licence is compatible
+version 3); code under "gpl version 2 only" may not. bouncy castle's mit licence is compatible, as are the rust
+crates' mit and apache 2.0
